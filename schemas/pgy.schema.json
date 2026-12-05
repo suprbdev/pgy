@@ -875,7 +875,9 @@
         "deferrable": { "type": "boolean" },
         "initiallyDeferred": { "type": "boolean", "description": "Implies deferrable." }
       },
-      "required": ["timing", "events", "procedure"],
+      "required": ["events", "procedure"],
+      "if": { "not": { "properties": { "constraint": { "const": true } }, "required": ["constraint"] } },
+      "then": { "required": ["timing"] },
       "additionalProperties": false
     },
     "constraint": {

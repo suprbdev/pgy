@@ -7229,7 +7229,8 @@ func schemaPrefixOf(fq string) string {
     return ""
 }
 
-// splitTopLevel splits a comma-separated list outside parentheses and quotes.
+// splitTopLevel splits a comma-separated list outside parentheses, brackets
+// and quotes.
 func splitTopLevel(s string) []string {
     out, depth, start, inQ := []string{}, 0, 0, false
     for i := 0; i < len(s); i++ {
@@ -7237,9 +7238,9 @@ func splitTopLevel(s string) []string {
         case c == '\'':
             inQ = !inQ
         case inQ:
-        case c == '(':
+        case c == '(' || c == '[':
             depth++
-        case c == ')':
+        case c == ')' || c == ']':
             depth--
         case c == ',' && depth == 0:
             out = append(out, strings.TrimSpace(s[start:i]))
@@ -8789,8 +8790,8 @@ func (sc *nameScope) functionSignature(sig string) string {
     return fmt.Sprintf("%s(%s)", funcPart, normalizedArgs)
 }
 
-// splitTopLevelQuotedParens splits on commas outside parentheses and single
-// or double quotes.
+// splitTopLevelQuotedParens splits on commas outside parentheses, brackets
+// (ARRAY['a', 'b']) and single or double quotes.
 func splitTopLevelQuotedParens(s string) []string {
     out, depth, start := []string{}, 0, 0
     var q byte
@@ -8800,9 +8801,9 @@ func splitTopLevelQuotedParens(s string) []string {
             if c == q { q = 0 }
         case c == '\'' || c == '"':
             q = c
-        case c == '(':
+        case c == '(' || c == '[':
             depth++
-        case c == ')':
+        case c == ')' || c == ']':
             depth--
         case c == ',' && depth == 0:
             out = append(out, s[start:i])

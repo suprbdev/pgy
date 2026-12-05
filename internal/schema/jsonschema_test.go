@@ -155,6 +155,8 @@ func TestJSONSchemaRejectsInvalid(t *testing.T) {
         "schema public:\n  table t:\n    columns:\n      id: {primaryKey: true}\n",
         // bad trigger timing
         "schema public:\n  table t:\n    columns: {id: {type: uuid}}\n    triggers:\n      trg: {timing: befor, events: [update], procedure: f()}\n",
+        // plain trigger without timing
+        "schema public:\n  table t:\n    columns: {id: {type: uuid}}\n    triggers:\n      trg: {events: [update], procedure: f()}\n",
         // foreign table without a server
         "schema public:\n  foreign table f:\n    columns: {id: {type: int}}\n",
         // foreign tables have no indexes
@@ -168,5 +170,13 @@ func TestJSONSchemaRejectsInvalid(t *testing.T) {
         if err := s.Validate(yamlToJSONValue(t, []byte(y))); err == nil {
             t.Errorf("invalid doc %d accepted, want validation error", i)
         }
+    }
+}
+
+func TestJSONSchemaConstraintTriggerWithoutTiming(t *testing.T) {
+    s := compileEditorSchema(t)
+    y := "schema public:\n  table t:\n    columns: {id: {type: uuid}}\n    triggers:\n      trg: {constraint: true, initiallyDeferred: true, events: [insert], procedure: f()}\n"
+    if err := s.Validate(yamlToJSONValue(t, []byte(y))); err != nil {
+        t.Errorf("constraint trigger without timing rejected:\n%v", err)
     }
 }

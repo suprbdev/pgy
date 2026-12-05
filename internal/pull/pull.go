@@ -2974,7 +2974,7 @@ func splitIdents(s string) []string {
 	return out
 }
 
-// splitTop splits on commas outside parentheses and quotes.
+// splitTop splits on commas outside parentheses, brackets and quotes.
 func splitTop(s string) []string {
 	out, depth, start := []string{}, 0, 0
 	inQ := false
@@ -2983,9 +2983,9 @@ func splitTop(s string) []string {
 		case c == '\'':
 			inQ = !inQ
 		case inQ:
-		case c == '(':
+		case c == '(' || c == '[':
 			depth++
-		case c == ')':
+		case c == ')' || c == ']':
 			depth--
 		case c == ',' && depth == 0:
 			out = append(out, s[start:i])

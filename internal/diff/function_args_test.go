@@ -84,3 +84,36 @@ func TestRoutineNewOverloadNotRenamed(t *testing.T) {
 		t.Errorf("a new overload with other types is created alongside, got:\n%s", sql)
 	}
 }
+
+func TestFunctionArrayDefaultSignature(t *testing.T) {
+	live := emptyLive()
+	live.Schemas["app"] = true
+	d := &schema.Database{Tables: map[string]*schema.Table{}, Functions: map[string]*schema.Function{
+		"app.f(a integer, layers text[] default ARRAY['x', 'y'])": {
+			Name: "f", ArgsSig: "(a integer, layers text[] default ARRAY['x', 'y'])", Returns: "integer", Language: "sql",
+			Body: "select a", Comment: "eff", RevokePublic: true, Grants: map[string][]string{"api": {"execute"}},
+		},
+	}}
+	sql := Render(Plan(live, d, false))
+	for _, want := range []string{
+		`create function "app"."f"(a integer, layers text[] default ARRAY['x', 'y'])`,
+		`comment on function "app"."f"(a integer, layers text[]) is 'eff';`,
+		`revoke all on function "app"."f"(a integer, layers text[]) from public;`,
+		`grant execute on function "app"."f"(a integer, layers text[]) to "api";`,
+	} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("want %q, got:\n%s", want, sql)
+		}
+	}
+}
+
+func TestSplitTopLevelBrackets(t *testing.T) {
+	in := "a integer, layers text[] default ARRAY['x', 'y'], m int[] = '{1,2}'"
+	want := []string{"a integer", " layers text[] default ARRAY['x', 'y']", " m int[] = '{1,2}'"}
+	if got := splitTopLevelQuotedParens(in); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("splitTopLevelQuotedParens = %q, want %q", got, want)
+	}
+	if got := splitTopLevel("ARRAY[1, 2], b"); len(got) != 2 || got[0] != "ARRAY[1, 2]" {
+		t.Errorf("splitTopLevel = %q", got)
+	}
+}
