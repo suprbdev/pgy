@@ -217,3 +217,35 @@ func TestPruneKeepsServerOfForeignInheritanceChild(t *testing.T) {
 		t.Errorf("a kept foreign inheritance child and its server must not be dropped:\n%s", drops)
 	}
 }
+
+func TestPruneSettledDropsOnlyPartsOfSettledRelations(t *testing.T) {
+	live := pruneLive()
+	live.Tables["app.keep"].Columns["legacy"] = &LiveColumn{Type: "text"}
+	settled := func(rel string) bool { return rel == "app.keep" }
+	p := PlanWith(live, pruneDesired(), Options{Unsafe: true, Prune: true, Settled: settled})
+	want := []string{
+		`drop trigger "keep_old_trg" on "app"."keep";`,
+		`alter table "app"."keep" drop constraint "keep_old_fk";`,
+		`alter table "app"."keep" drop constraint "keep_old_check";`,
+		`drop index "app"."keep_old_idx";`,
+		`alter table "app"."keep" drop column "legacy";`,
+	}
+	if got := strings.Join(p.Drops, "\n"); got != strings.Join(want, "\n") {
+		t.Errorf("drops:\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
+	}
+	p = PlanWith(live, pruneDesired(), Options{Unsafe: true, Prune: true, Settled: func(string) bool { return false }})
+	if len(p.Drops) != 0 { t.Errorf("nothing is settled, drops: %v", p.Drops) }
+}
+
+func TestPruneSettledLeavesBlockedColumnWithoutWarning(t *testing.T) {
+	live := pruneLive()
+	live.Tables["app.keep"].Columns["legacy"] = &LiveColumn{Type: "text"}
+	live.ColumnDependents = map[string][]ColumnDependent{"app.keep.legacy": {{Kind: "view", Name: "app.v_gone"}}}
+	p := PlanWith(live, pruneDesired(), Options{Unsafe: true, Prune: true, Settled: func(rel string) bool { return rel == "app.keep" }})
+	if strings.Contains(strings.Join(p.Drops, "\n"), `drop column "legacy"`) { t.Errorf("the view is only dropped by a later step: %v", p.Drops) }
+	for _, w := range p.Warnings {
+		if strings.Contains(w.Message, "legacy") { t.Errorf("a later step decides, got warning %q", w.Message) }
+	}
+	p = PlanWith(live, pruneDesired(), Options{Unsafe: true, Prune: true})
+	if !strings.Contains(strings.Join(p.Drops, "\n"), `drop column "legacy"`) { t.Errorf("the whole plan drops the view, then the column: %v", p.Drops) }
+}

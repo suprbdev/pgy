@@ -8,9 +8,17 @@ import (
     "github.com/suprbdev/pgy/internal/schema"
 )
 
-func Simulate(live *Live, desired *schema.Database) *Live {
+// Simulate returns a copy of live as it is once a plan for desired has run,
+// followed by drops, the drops of the earlier steps of a split plan (see
+// Options.Settled): the parts of tables and views they remove are gone from
+// the copy, and so are the dependents of routines and extensions they
+// remove.
+func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
     out := cloneLive(live.scoped())
-    if desired == nil { return out }
+    if desired == nil {
+        forgetDrops(out, drops)
+        return out
+    }
     desired = withUnmovedExtensions(out, desired)
     desired = expandAllPrivileges(desired, out.ServerVersion)
     out, _ = applyRenames(out, desired)
@@ -24,7 +32,9 @@ func Simulate(live *Live, desired *schema.Database) *Live {
     for fq, dt := range desired.Tables {
         if dt != nil && dt.Data != nil {
             if out.TableData == nil { out.TableData = map[string]*LiveTableData{} }
-            out.TableData[fq] = &LiveTableData{Changed: map[int][]string{}}
+            td := &LiveTableData{Changed: map[int][]string{}}
+            if ld := out.TableData[fq]; ld != nil { td.Extra, td.KeyEquals, td.KeyTypes = ld.Extra, ld.KeyEquals, ld.KeyTypes }
+            out.TableData[fq] = td
         }
     }
 
@@ -490,7 +500,113 @@ func Simulate(live *Live, desired *schema.Database) *Live {
         if dt == nil { continue }
         simulateTable(out, fq, dt)
     }
+    forgetDrops(out, drops)
     return out
+}
+
+// forgetDrops removes from live the columns, constraints, indexes,
+// triggers, rules, policies, statistics and data rows of tables and views
+// that drops remove, as the statements planPrune, planPolicies, planData and
+// the column drops of planWith write them, and the dependents of routines
+// and extensions they remove.
+func forgetDrops(live *Live, drops []string) {
+    if len(drops) == 0 { return }
+    dropped := droppedObjects(drops)
+    dropPartitions(dropped, live)
+    for _, rels := range []map[string]*LiveTable{live.Tables, live.MatViewTables, live.ViewTables} {
+        for _, fq := range sortedKeys(rels) {
+            if lt := rels[fq]; lt != nil { forgetTableParts(live, fq, lt, dropped) }
+        }
+    }
+    for fq, ld := range live.TableData {
+        if ld == nil || len(ld.Extra) == 0 { continue }
+        for _, stmt := range drops {
+            if strings.HasPrefix(stmt, "delete from "+dataTarget(fq, false)+" where ") || strings.HasPrefix(stmt, "delete from "+dataTarget(fq, true)+" where ") {
+                c := *ld
+                c.Extra = nil
+                live.TableData[fq] = &c
+                break
+            }
+        }
+    }
+    gone := func(deps []ExtensionDependent) []ExtensionDependent {
+        if deps == nil { return nil }
+        out := []ExtensionDependent{}
+        for _, d := range deps {
+            if !d.removedBy(dropped) { out = append(out, d) }
+        }
+        return out
+    }
+    for _, lf := range live.FunctionDefs {
+        if lf != nil { lf.Dependents = gone(lf.Dependents) }
+    }
+    for _, lp := range live.ProcedureDefs {
+        if lp != nil { lp.Dependents = gone(lp.Dependents) }
+    }
+    for _, le := range live.ExtensionDefs {
+        if le != nil { le.Dependents = gone(le.Dependents) }
+    }
+    if len(live.ColumnDependents) == 0 { return }
+    deps := map[string][]ColumnDependent{}
+    for col, list := range live.ColumnDependents {
+        if i := strings.LastIndexByte(col, '.'); i > 0 && dropped["alter table "+pqIdent(col[:i])+" drop column "+quoteIdent(col[i+1:])] { continue }
+        kept := []ColumnDependent{}
+        for _, d := range list {
+            if !dependentDropped(d, dropped) { kept = append(kept, d) }
+        }
+        deps[col] = kept
+    }
+    live.ColumnDependents = deps
+}
+
+// forgetTableParts removes from lt, table or view fq of live, the parts that
+// the statements in dropped (see droppedObjects) remove.
+func forgetTableParts(live *Live, fq string, lt *LiveTable, dropped map[string]bool) {
+    rel := pqIdent(fq)
+    schemaPrefix := ""
+    if i := strings.IndexByte(fq, '.'); i >= 0 { schemaPrefix = fq[:i+1] }
+    for _, name := range sortedKeys(lt.Triggers) {
+        if !dropped["drop trigger "+quoteIdent(name)+" on "+rel] { continue }
+        delete(lt.Triggers, name)
+        delete(lt.TriggerComments, name)
+        delete(lt.TriggerEnabled, name)
+    }
+    for _, name := range sortedKeys(lt.Rules) {
+        if !dropped["drop rule "+quoteIdent(name)+" on "+rel] { continue }
+        delete(lt.Rules, name)
+        delete(lt.RuleComments, name)
+    }
+    for _, name := range sortedKeys(lt.Policies) {
+        if !dropped["drop policy "+quoteIdent(name)+" on "+rel] { continue }
+        delete(lt.Policies, name)
+        delete(lt.PolicyComments, name)
+    }
+    for _, key := range sortedKeys(lt.Statistics) {
+        if dropped["drop statistics "+liveStatisticTarget(fq, key, lt.Statistics[key])] { delete(lt.Statistics, key) }
+    }
+    for _, name := range sortedKeys(lt.Constraints) {
+        if dropped["alter table "+rel+" drop constraint "+quoteIdent(name)] { forgetConstraint(lt, name) }
+    }
+    for _, name := range sortedKeys(lt.Indexes) {
+        if dropped["drop index "+pqIdent(schemaPrefix+name)] { forgetIndex(lt, name) }
+    }
+    if live.Tables[fq] != lt { return }
+    for _, cn := range sortedKeys(lt.Columns) {
+        if dropped["alter table "+rel+" drop column "+quoteIdent(cn)] { forgetColumn(live, fq, cn) }
+    }
+}
+
+// dependentDropped reports whether one of the statements in dropped (see
+// droppedObjects) removes the trigger, rule, policy or generated column d.
+func dependentDropped(d ColumnDependent, dropped map[string]bool) bool {
+    rel := pqIdent(d.Table)
+    switch d.Kind {
+    case "trigger", "rule", "policy":
+        return dropped["drop "+d.Kind+" "+quoteIdent(d.Name)+" on "+rel]
+    case "generated":
+        return dropped["alter table "+rel+" drop column "+quoteIdent(d.Name)]
+    }
+    return false
 }
 
 func simulateFunction(out *Live, k string, f *schema.Function) {

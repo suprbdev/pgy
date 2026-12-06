@@ -213,3 +213,139 @@ func TestIntegrationSplitArgumentDefaultReplacedOnce(t *testing.T) {
 		t.Errorf("the split migrations must converge, left:\n%s", rest)
 	}
 }
+
+func TestIntegrationSplitPruneDropsInDeclaringGroup(t *testing.T) {
+	admin := connect(t)
+	ctx := context.Background()
+	pool := freshDatabase(t, admin, "pgytest_split_prune")
+	if _, err := pool.Exec(ctx, `
+		create schema app;
+		create table parent (key text primary key);
+		create table child (
+			id integer primary key,
+			parent_key text,
+			legacy text,
+			constraint parent_key_fk foreign key (parent_key) references parent (key),
+			constraint legacy_check check (legacy <> '')
+		);
+		create index child_parent_key_idx on child (parent_key);
+		create function touch() returns trigger language plpgsql as $$begin return new; end$$;
+		create trigger touch before update on child for each row execute function touch();
+		create policy own on child using (true);
+		create policy old on child using (true);
+		create table kind (id integer primary key, name text not null);
+		insert into kind values (1, 'one'), (2, 'two');
+		create table moved (id integer primary key, ref text references parent (key));
+		create table other (id integer primary key);
+		create table gone (id integer primary key references child (id));`); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	files := map[string]string{
+		"a.yml": "schema public:\n  table parent:\n    columns:\n      key: {type: text, primaryKey: true}\n",
+		"b.yml": `schema public:
+  table child:
+    columns:
+      id: {type: integer, primaryKey: true}
+      parent_key: {type: text, nullable: true}
+    policies:
+      own: {using: "true"}
+    dependsOn: [table parent]
+  table kind:
+    columns:
+      id: {type: integer, primaryKey: true}
+      name: {type: text}
+    data:
+      rows:
+        - {id: 1, name: one}
+schema app:
+  table moved:
+    renamedFrom: public.moved
+    columns:
+      id: {type: integer, primaryKey: true}
+      ref: {type: text, nullable: true}
+`,
+		"c.yml": "schema public:\n  table other:\n    columns:\n      id: {type: integer, primaryKey: true}\n",
+	}
+	var paths []string
+	for _, name := range []string{"a.yml", "b.yml", "c.yml"} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(files[name]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+	full, err := schema.LoadAndMerge(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := diff.Options{Unsafe: true, Prune: true}
+	introspect := func() *diff.Live {
+		live, err := diff.Introspect(ctx, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := diff.IntrospectExtensions(ctx, pool, live, full, opts); err != nil {
+			t.Fatal(err)
+		}
+		if err := diff.IntrospectDataWith(ctx, pool, live, full, opts); err != nil {
+			t.Fatal(err)
+		}
+		return live
+	}
+	groups, err := group.Split(paths, group.ModeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps, err := group.Plan(introspect(), paths, groups, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := group.Render(steps)
+	in := map[string]string{}
+	for _, s := range steps {
+		for _, stmt := range append(append(append([]string{}, s.Plan.Creates...), s.Plan.Alters...), s.Plan.Drops...) {
+			if prev, ok := in[stmt]; ok {
+				t.Fatalf("%s is in both %s and %s:\n%s", stmt, prev, s.Name, sql)
+			}
+			in[stmt] = s.Name
+		}
+	}
+	for stmt, want := range map[string]string{
+		`alter table "public"."child" drop constraint "parent_key_fk";`: "b",
+		`alter table "public"."child" drop constraint "legacy_check";`:  "b",
+		`drop index "public"."child_parent_key_idx";`:                   "b",
+		`drop trigger "touch" on "public"."child";`:                     "b",
+		`drop policy "old" on "public"."child";`:                        "b",
+		`alter table "public"."child" drop column "legacy";`:            "b",
+		`delete from only "public"."kind" where "id" = '2';`:            "b",
+		`alter table "public"."moved" set schema "app";`:                "b",
+		`drop table "public"."gone";`:                                   "c",
+		`drop function "public"."touch"();`:                             "c",
+	} {
+		if got := in[stmt]; got != want {
+			t.Errorf("%s: want it in %s, got %q", stmt, want, got)
+		}
+	}
+	if strings.Contains(sql, `drop table "public"."moved"`) || strings.Contains(sql, `drop table "app"."moved"`) {
+		t.Errorf("a moved table must not be dropped")
+	}
+	if t.Failed() {
+		t.Fatalf("plan:\n%s", sql)
+	}
+	for _, s := range steps {
+		for _, w := range s.Plan.Warnings {
+			t.Errorf("unexpected warning [%s] %s", s.Name, w.Message)
+		}
+		if err := db.ApplyInTx(ctx, pool, diff.Render(s.Plan)); err != nil {
+			t.Fatalf("step %s: %v\n%s", s.Name, err, diff.Render(s.Plan))
+		}
+	}
+	if rest := diff.Render(diff.PlanWith(introspect(), full, opts)); rest != "" {
+		t.Errorf("the split migrations must converge, left:\n%s", rest)
+	}
+	var rows int
+	if err := pool.QueryRow(ctx, "select count(*) from kind").Scan(&rows); err != nil || rows != 1 {
+		t.Errorf("kind keeps one row, got %d (%v)", rows, err)
+	}
+}

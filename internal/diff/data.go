@@ -900,10 +900,11 @@ func dataTableOrder(desired *schema.Database) []string {
 // desired into the live tables: INSERT for missing rows and UPDATE of the
 // differing columns for changed ones, in foreign key order, and, when
 // prune is set, DELETE (in reverse order) for live rows the YAML does not
-// declare, except in external tables. A changed key column is one whose
-// live value equals the declared one in the column's type but is written
-// differently, and is rewritten like any other column. A table created by
-// this plan gets all of its rows
+// declare, except in external tables and, when settled is set (see
+// Options.Settled), in the tables it does not accept. A changed key column
+// is one whose live value equals the declared one in the column's type but
+// is written differently, and is rewritten like any other column. A table
+// created by this plan gets all of its rows
 // inserted. An existing table without introspected data (IntrospectData was
 // not run) gets an upsert of every row. Each table whose rows the plan
 // writes, or whose sequences are behind them (LiveTableData.SequenceBehind),
@@ -918,7 +919,7 @@ func dataTableOrder(desired *schema.Database) []string {
 // the extension keeps a table of), as pg_dump restores them, so that what
 // the extension adds then finds the declared rows and the sequence past
 // them. Their inserts skip a row whose key the extension added after all.
-func planData(live *Live, desired *schema.Database, prune bool) (early, writes, deletes []string) {
+func planData(live *Live, desired *schema.Database, prune bool, settled func(string) bool) (early, writes, deletes []string) {
     order := dataTableOrder(desired)
     for _, fq := range order {
         dt := desired.Tables[fq]
@@ -983,7 +984,7 @@ func planData(live *Live, desired *schema.Database, prune bool) (early, writes, 
         for i := len(order) - 1; i >= 0; i-- {
             fq := order[i]
             ld := live.TableData[fq]
-            if ld == nil || desired.External.HasRelation(fq) { continue }
+            if ld == nil || desired.External.HasRelation(fq) || settled != nil && !settled(fq) { continue }
             key := desired.Tables[fq].DataKey()
             for _, ex := range ld.Extra {
                 deletes = append(deletes, fmt.Sprintf("delete from %s where %s;", dataTarget(fq, partitioned(live, desired.Tables[fq], fq)), dataKeyWhere(key, ld.KeyEquals, ld.KeyTypes, func(k string) string { return quoteString(ex[k]) })))

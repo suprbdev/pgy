@@ -97,11 +97,13 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     full := merge(func(string) bool { return true })
     ix := newIndex(full)
     ordered := order(groups, files, ix)
+    settledIn := settledGroups(ordered, files)
 
     steps := []Step{}
     included := map[string]bool{}
     var prev *schema.Database
     var pending []diff.Warning
+    var dropped []string
     for i, g := range ordered {
         for _, f := range g.Files { included[f] = true }
         cur := merge(func(p string) bool { return included[p] })
@@ -150,11 +152,14 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
 
         last := i == len(ordered)-1
         stepOpts := opts
-        stepOpts.Prune = opts.Prune && last
-        p := diff.PlanWith(diff.Simulate(live, prev), cur, stepOpts)
+        if !last {
+            step := i
+            stepOpts.Settled = func(rel string) bool { at, ok := settledIn[rel]; return ok && at == step }
+        }
+        p := diff.PlanWith(diff.Simulate(live, prev, dropped...), cur, stepOpts)
         p.Warnings = append(pending, diff.KeepExisting(p.Warnings, live, full)...)
         pending = nil
-        if !last { p.Drops = nil }
+        dropped = append(dropped, p.Drops...)
         if hasStatements(p) {
             steps = append(steps, Step{Name: g.Name, Plan: p})
         } else {
@@ -170,6 +175,21 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
         }
     }
     return steps, nil
+}
+
+// settledGroups returns, for each table and view the files of groups
+// declare, the index of the last group that declares it: the step of a split
+// plan that drops the parts of it no file declares (see diff.Options.Settled).
+func settledGroups(groups []Group, files map[string]*schema.Database) map[string]int {
+    out := map[string]int{}
+    for gi, g := range groups {
+        for _, f := range g.Files {
+            for _, r := range declared(files[f]) {
+                if r.kind == kindTable || r.kind == kindView { out[r.key] = gi }
+            }
+        }
+    }
+    return out
 }
 
 func order(groups []Group, files map[string]*schema.Database, ix *index) []Group {
