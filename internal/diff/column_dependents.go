@@ -543,10 +543,14 @@ func forgetConstraint(lt *LiveTable, name string) {
 // whose own drop is left out (leftOut, by column, says whether --prune would
 // let it go). Undeclared views, triggers and rules that prune drops first
 // don't count. prunable reports whether --prune would drop all of them.
-func columnDropBlocked(live *Live, desired *schema.Database, fq, cn string, leftOut map[string]bool, prune bool) (w *Warning, prunable bool) {
+// When settled is set (see Options.Settled), only the triggers and rules of
+// the declared relations it accepts, and the policies their policies blocks
+// leave out, count as dropped first.
+func columnDropBlocked(live *Live, desired *schema.Database, fq, cn string, leftOut map[string]bool, prune bool, settled func(string) bool) (w *Warning, prunable bool) {
     managed := managedSchemas(desired)
     exists := func(v string) bool { return live.Views[v] || live.MatViews[v] }
-    declaredRelation := func(rel string) bool { return desired.Tables[rel] != nil || desired.Views[rel] != nil }
+    inScope := func(rel string) bool { return settled == nil || settled(rel) }
+    declaredRelation := func(rel string) bool { return (desired.Tables[rel] != nil || desired.Views[rel] != nil) && inScope(rel) }
     names, policies := []string{}, false
     prunable = true
     for _, d := range dedupeDependents(live.ColumnDependents[fq+"."+cn]) {
@@ -556,7 +560,7 @@ func columnDropBlocked(live *Live, desired *schema.Database, fq, cn string, left
             vw := desired.Views[d.Name]
             if !exists(d.Name) || vw != nil && strings.TrimSpace(vw.Query) != "" { continue }
             schemaName, _, _ := strings.Cut(d.Name, ".")
-            canPrune = vw == nil && managed[schemaName] && !live.ExtensionMembers["rel:"+d.Name]
+            canPrune = settled == nil && vw == nil && managed[schemaName] && !live.ExtensionMembers["rel:"+d.Name]
             names = append(names, "view "+d.Name)
             if d.Kind == "matview" { names[len(names)-1] = "materialized " + names[len(names)-1] }
         case "trigger", "rule":
@@ -564,12 +568,12 @@ func columnDropBlocked(live *Live, desired *schema.Database, fq, cn string, left
             inherited := false
             if lt := live.Tables[d.Table]; lt != nil { inherited = lt.TriggerInherited[d.Name] && d.Kind == "trigger" }
             schemaName, _, _ := strings.Cut(d.Table, ".")
-            undeclaredView := live.Views[d.Table] && desired.Views[d.Table] == nil && managed[schemaName] && !live.ExtensionMembers["rel:"+d.Table]
+            undeclaredView := settled == nil && live.Views[d.Table] && desired.Views[d.Table] == nil && managed[schemaName] && !live.ExtensionMembers["rel:"+d.Table]
             canPrune = !inherited && (declaredRelation(d.Table) || undeclaredView)
             names = append(names, fmt.Sprintf("%s %s on %s", d.Kind, d.Name, d.Table))
         case "policy":
             if dependentDeclared(desired, d) { continue }
-            if dt := desired.Tables[d.Table]; dt != nil && dt.Policies != nil { continue }
+            if dt := desired.Tables[d.Table]; dt != nil && dt.Policies != nil && inScope(d.Table) { continue }
             policies = policies || desired.Tables[d.Table] != nil
             names = append(names, fmt.Sprintf("policy %s on %s", d.Name, d.Table))
         case "generated":

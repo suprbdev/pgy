@@ -47,6 +47,16 @@ type Options struct {
     // own (the config's external: block), which the plan leaves alone; see
     // schema.Database.External.
     External *schema.External
+    // Settled, when set, makes the plan one step of a plan split by schema
+    // file (diff --split) that a later step completes. Its drops are then
+    // only of parts of the declared tables and views Settled accepts, which
+    // no later step declares again: undeclared columns (with Unsafe), the
+    // policies a policies block leaves out and, with Unsafe and Prune,
+    // undeclared triggers, constraints, indexes, statistics, rules and data
+    // rows. Prune drops nothing else, and what it cannot drop yet, such as a
+    // column something outside these relations still uses, is left without
+    // a warning to the step that plans the whole schema.
+    Settled func(relation string) bool
 }
 
 // planPrune returns the DROP statements for live objects the desired schema
@@ -66,20 +76,25 @@ type Options struct {
 // not own. A routine that objects the plan keeps still use (see
 // LiveFunction.Dependents) is kept too, with a warning.
 //
+// When settled is set (see Options.Settled), only the triggers,
+// constraints, indexes, statistics and rules of the declared tables and
+// views it accepts are dropped, and those of an owner the connecting role
+// lacks the privileges of are kept without a warning.
+//
 // early holds the drops that must precede column drops (triggers,
 // constraints, indexes, views); late holds the drops of objects other
 // objects may still reference until then (tables, routines, sequences,
 // domains, types). Objects of one kind are dropped in a single statement so
 // dependencies among them do not dictate an order. planned holds the drops
 // the rest of the plan makes, which may remove what uses a routine.
-func planPrune(live *Live, desired *schema.Database, migrationsTable string, planned []string) (early, late []string, warnings []Warning) {
+func planPrune(live *Live, desired *schema.Database, migrationsTable string, planned []string, settled func(string) bool) (early, late []string, warnings []Warning) {
     if migrationsTable == "" { migrationsTable = "pgy.migrations" }
     inScope := pruneScope(live, desired)
     owned := func(kind, key, fq, parts string) bool {
         owner := live.Owners[key]
         if desired.External.HasRole(owner) { return false }
         if !live.mayDrop(owner) {
-            warnings = append(warnings, notOwnerWarning(live, kind+" "+fq, owner, parts))
+            if settled == nil { warnings = append(warnings, notOwnerWarning(live, kind+" "+fq, owner, parts)) }
             return false
         }
         return true
@@ -88,12 +103,12 @@ func planPrune(live *Live, desired *schema.Database, migrationsTable string, pla
 
     for _, fq := range sortedKeys(desired.Tables) {
         dt, lt := desired.Tables[fq], live.Tables[fq]
-        if dt == nil || lt == nil || dt.AttributeOnly() || live.ExtensionMembers["rel:"+fq] || desired.External.HasRelation(fq) || attachesPartition(dt, lt) || foreignKindMismatch(dt, lt) { continue }
+        if dt == nil || lt == nil || settled != nil && !settled(fq) || dt.AttributeOnly() || live.ExtensionMembers["rel:"+fq] || desired.External.HasRelation(fq) || attachesPartition(dt, lt) || foreignKindMismatch(dt, lt) { continue }
         if drops := pruneTableObjects(fq, dt, lt); len(drops) > 0 && owned("table", "rel:"+fq, fq, tableObjects) { early = append(early, drops...) }
     }
     for _, fq := range sortedKeys(desired.Views) {
         vw := desired.Views[fq]
-        if vw == nil || strings.TrimSpace(vw.Query) == "" || live.ExtensionMembers["rel:"+fq] || desired.External.HasRelation(fq) { continue }
+        if vw == nil || settled != nil && !settled(fq) || strings.TrimSpace(vw.Query) == "" || live.ExtensionMembers["rel:"+fq] || desired.External.HasRelation(fq) { continue }
         var drops []string
         if lt := live.MatViewTables[fq]; vw.Materialized && lt != nil {
             drops = pruneIndexes(fq, vw.Indexes, lt)
@@ -103,6 +118,7 @@ func planPrune(live *Live, desired *schema.Database, migrationsTable string, pla
         }
         if len(drops) > 0 && owned("view", "rel:"+fq, fq, tableObjects) { early = append(early, drops...) }
     }
+    if settled != nil { return early, nil, warnings }
 
     undeclared := func(kind string, liveSet map[string]bool, declared func(string) bool, extKind string) []string {
         out := []string{}

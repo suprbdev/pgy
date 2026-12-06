@@ -3081,6 +3081,8 @@ func PlanWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
 // only echo an extension's move to another schema.
 func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     unsafe := opts.Unsafe
+    prune, settled := opts.Unsafe && opts.Prune, opts.Settled
+    if settled != nil { opts.Prune = false }
     live = withExtensionObjects(live, desired)
     desired = withExternal(desired, opts)
     desired, settingWarnings := withoutUnknownSettings(live, desired)
@@ -3258,7 +3260,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
         plan.Creates = append(plan.Creates, inCurrentDatabase("alter database %I ", c))
         if setsSearchPath(c) { plan.Creates = append(plan.Creates, c+";") }
     }
-    memberData, dataWrites, dataDeletes := planData(live, desired, opts.Unsafe && opts.Prune)
+    memberData, dataWrites, dataDeletes := planData(live, desired, prune, settled)
     dataFirst, dataTriggers := dataFirstTables(live, desired), []string{}
     triggersOf := func(fq string) *[]string {
         if dataFirst[fq] { return &dataTriggers }
@@ -3762,7 +3764,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
                 if stmt := replicaIdentityStmt(fq, dt, lt); stmt != "" { plan.Alters = append(plan.Alters, stmt) }
                 if stmt := clusterOnStmt(fq, dt, lt); stmt != "" { plan.Alters = append(plan.Alters, stmt) }
                 // drops
-                if unsafe && dt.PartitionOf == "" && dt.Of == "" && lt.OfType == "" {
+                if unsafe && dt.PartitionOf == "" && dt.Of == "" && lt.OfType == "" && (settled == nil || settled(fq)) {
                     dropCols := []string{}
                     for cn, lc := range lt.Columns {
                         if _, ok := dt.Columns[cn]; !ok && !lc.Inherited && !parentDeclaresColumn(desired, dt, cn, 0) { dropCols = append(dropCols, cn) }
@@ -3771,8 +3773,8 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
                     sort.SliceStable(dropCols, func(i, j int) bool { return lt.Columns[dropCols[i]].Generated != "" && lt.Columns[dropCols[j]].Generated == "" })
                     leftOut := map[string]bool{}
                     for _, cn := range dropCols {
-                        if w, prunable := columnDropBlocked(live, desired, fq, cn, leftOut, opts.Prune); w != nil {
-                            plan.Warnings = append(plan.Warnings, *w)
+                        if w, prunable := columnDropBlocked(live, desired, fq, cn, leftOut, prune, settled); w != nil {
+                            if settled == nil { plan.Warnings = append(plan.Warnings, *w) }
                             leftOut[cn] = prunable
                             continue
                         }
@@ -3792,7 +3794,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     if len(dataWrites) > 0 && dataDefersEvents(live, desired) { plan.Alters = append(plan.Alters, "set constraints all immediate;") }
     plan.Alters = append(plan.Alters, dataTriggers...)
     plan.Alters = append(plan.Alters, deferredFKs...)
-    planPolicies(plan, live, desired, unsafe, pendingMembers)
+    planPolicies(plan, live, desired, unsafe, pendingMembers, settled)
     planPublications(plan, live, desired, opts)
     plan.Drops = append(plan.Drops, columnDrops...)
     plan.Alters = append(plan.Alters, planOwners(live, desired)...)
@@ -3806,8 +3808,12 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     plan.Alters = append(plan.Alters, typeChangePost...)
     if len(dataDeletes) > 0 && dataDefersEvents(live, desired) { dataDeletes = append(dataDeletes, "set constraints all immediate;") }
     plan.Drops = append(dataDeletes, plan.Drops...)
+    if prune && settled != nil {
+        early, _, _ := planPrune(live, desired, opts.MigrationsTable, plan.Drops, settled)
+        plan.Drops = append(early, plan.Drops...)
+    }
     if opts.Unsafe && opts.Prune {
-        early, late, pruneWarnings := planPrune(live, desired, opts.MigrationsTable, plan.Drops)
+        early, late, pruneWarnings := planPrune(live, desired, opts.MigrationsTable, plan.Drops, nil)
         plan.Drops = append(append(early, plan.Drops...), late...)
         plan.Warnings = append(plan.Warnings, pruneWarnings...)
         _, inheritWarnings := keptInheritanceChildren(live, desired, opts.MigrationsTable)
@@ -7309,8 +7315,9 @@ func renderTrigger(fq string, tr *schema.Trigger) string {
 // the table of an attribute-only declaration that live lacks may then come
 // with row level security and policies of its own, so each declared policy
 // is dropped if it exists before it is created, and --unsafe disables what
-// the declaration turns off.
-func planPolicies(plan *PlanDiff, live *Live, desired *schema.Database, unsafe, pending bool) {
+// the declaration turns off. When settled is set (see Options.Settled), only
+// the tables it accepts lose the policies their policies block leaves out.
+func planPolicies(plan *PlanDiff, live *Live, desired *schema.Database, unsafe, pending bool, settled func(string) bool) {
     tableNames := make([]string, 0, len(desired.Tables))
     for k := range desired.Tables { tableNames = append(tableNames, k) }
     sort.Strings(tableNames)
@@ -7377,7 +7384,7 @@ func planPolicies(plan *PlanDiff, live *Live, desired *schema.Database, unsafe, 
             if pol.WithCheck != "" { stmt += fmt.Sprintf(" with check (%s)", pol.WithCheck) }
             plan.Alters = append(plan.Alters, stmt+";")
         }
-        if dt.Policies != nil && !desired.External.HasRelation(fq) {
+        if dt.Policies != nil && !desired.External.HasRelation(fq) && (settled == nil || settled(fq)) {
             removed := []string{}
             for name := range livePolicies {
                 if !desiredPolicies[name] { removed = append(removed, name) }

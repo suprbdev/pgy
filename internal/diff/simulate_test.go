@@ -196,3 +196,42 @@ func TestSimulateProcedureArgumentDefaultConverges(t *testing.T) {
         t.Errorf("CREATE OR REPLACE sets the arguments and keeps the security the YAML leaves out, got %+v", lp)
     }
 }
+
+func TestSimulateForgetsDrops(t *testing.T) {
+    live := pruneLive()
+    keep := live.Tables["app.keep"]
+    keep.Columns["legacy"] = &LiveColumn{Type: "text"}
+    keep.Policies["old_pol"] = &LivePolicy{Cmd: "all"}
+    live.ColumnDependents = map[string][]ColumnDependent{
+        "app.keep.legacy": {{Kind: "trigger", Name: "keep_old_trg", Table: "app.keep"}},
+        "app.keep.id":     {{Kind: "trigger", Name: "keep_old_trg", Table: "app.keep"}, {Kind: "trigger", Name: "keep_trg", Table: "app.keep"}},
+    }
+    sig := normalizeFunctionSignature("app.f_gone(a integer, b text)")
+    live.FunctionDefs[sig].Dependents = []ExtensionDependent{{Description: "trigger keep_old_trg on table app.keep", RemovedBy: []string{`drop trigger "keep_old_trg" on "app"."keep"`}}}
+    live.TableData = map[string]*LiveTableData{"app.keep": {Extra: []map[string]string{{"id": "2"}}}}
+    drops := []string{
+        `drop trigger "keep_old_trg" on "app"."keep";`,
+        `alter table "app"."keep" drop constraint "keep_old_fk";`,
+        `drop index "app"."keep_old_idx";`,
+        `drop index "app"."mv_old_idx";`,
+        `drop policy "old_pol" on "app"."keep";`,
+        `alter table "app"."keep" drop column "legacy";`,
+        `delete from only "app"."keep" where "id" = '2';`,
+    }
+    out := Simulate(live, nil, drops...)
+    lt := out.Tables["app.keep"]
+    if _, ok := lt.Triggers["keep_old_trg"]; ok { t.Error("trigger kept") }
+    if _, ok := lt.Triggers["keep_trg"]; !ok { t.Error("undropped trigger forgotten") }
+    if lt.Constraints["keep_old_fk"] || lt.ConstraintDefs["keep_old_fk"] != "" { t.Error("constraint kept") }
+    if !lt.Constraints["keep_fk"] { t.Error("undropped constraint forgotten") }
+    if lt.Indexes["keep_old_idx"] || out.MatViewTables["app.mv_keep"].Indexes["mv_old_idx"] { t.Error("index kept") }
+    if lt.Policies["old_pol"] != nil { t.Error("policy kept") }
+    if lt.Columns["legacy"] != nil { t.Error("column kept") }
+    if len(out.TableData["app.keep"].Extra) != 0 { t.Error("deleted rows kept") }
+    if deps := out.FunctionDefs[sig].Dependents; deps == nil || len(deps) != 0 { t.Errorf("dependents: %v", deps) }
+    if _, ok := out.ColumnDependents["app.keep.legacy"]; ok { t.Error("dependents of the dropped column kept") }
+    if deps := out.ColumnDependents["app.keep.id"]; len(deps) != 1 || deps[0].Name != "keep_trg" { t.Errorf("column dependents: %v", deps) }
+    if _, ok := live.Tables["app.keep"].Triggers["keep_old_trg"]; !ok || len(live.FunctionDefs[sig].Dependents) != 1 || len(live.ColumnDependents["app.keep.legacy"]) != 1 {
+        t.Error("Simulate must not change live")
+    }
+}

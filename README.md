@@ -320,7 +320,7 @@ pgy commit init                    # 0001_init_core_user.sql, 0002_init_core_org
   - objects named in view queries, SQL function bodies and domain checks
   - the file that owns a table another file extends
 - Foreign keys, triggers, policies, indexes, constraints and defaults that reference something a later group creates are moved into that later group, so circular references between files still work.
-- Extensions and roles always go into the first migration. Drops (`--unsafe`, `--prune`) only go into the last one.
+- Extensions and roles always go into the first migration. A drop of part of a table or view, such as a column (`--unsafe`), a policy its `policies:` block leaves out, or an undeclared constraint, index, trigger, rule, statistics object or data row (`--unsafe --prune`), goes into the group of the last file that declares the table or view. One that has to wait for a drop of the last group, like a column an undeclared view still uses, goes there instead. What no file declares any more (tables, views, routines, types, sequences, extensions and the like) is dropped in the last migration.
 - Against an existing database, only groups with changes produce migrations. Each change lands in the group of the file that declares it, once: a view, routine or rule with `replace: true` is re-emitted there and not again in the groups after it.
 
 References inside SQL text are found by name. A name that only looks like a reference can, at worst, reorder or merge groups. Use `dependsOn` for any cross-file dependency the scan cannot see.

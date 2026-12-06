@@ -644,7 +644,7 @@ schema public:
     if strings.Contains(sql, `drop column "author"`) { t.Fatalf("column declared by a later file must not be dropped:\n%s", sql) }
 }
 
-func TestPlanUnsafeDropsOnlyInFinalStep(t *testing.T) {
+func TestPlanUnsafeDropsInDeclaringStep(t *testing.T) {
     _, p := writeSchemas(t, map[string]string{
         "a.yml": "tables:\n  a:\n    columns:\n      id: {type: int}\n",
         "b.yml": "tables:\n  b:\n    columns:\n      id: {type: int}\n",
@@ -653,10 +653,11 @@ func TestPlanUnsafeDropsOnlyInFinalStep(t *testing.T) {
         "public.a": {Columns: map[string]*diff.LiveColumn{"id": {Type: "integer"}, "old": {Type: "text"}}},
     }}
     steps := planFiles(t, live, p("a.yml", "b.yml"), ModeFile, true)
-    if got := stepNames(steps); !reflect.DeepEqual(got, []string{"b"}) { t.Fatalf("got %v", got) }
-    if sql := stepSQL(t, steps, "b"); !strings.Contains(sql, `alter table "public"."a" drop column "old";`) {
-        t.Fatalf("expected drop in final step:\n%s", sql)
+    if got := stepNames(steps); !reflect.DeepEqual(got, []string{"a", "b"}) { t.Fatalf("got %v", got) }
+    if sql := stepSQL(t, steps, "a"); !strings.Contains(sql, `alter table "public"."a" drop column "old";`) {
+        t.Fatalf("expected the drop in the step of the file declaring the table:\n%s", sql)
     }
+    if sql := stepSQL(t, steps, "b"); strings.Contains(sql, "drop") { t.Fatalf("the final step must not drop it again:\n%s", sql) }
 }
 
 func TestPlanPrunesExtensionsInFinalStep(t *testing.T) {
