@@ -116,6 +116,7 @@ Settings come from flags, then environment variables, then a config file, then d
 | `--config` | `PGY_CONFIG` | `pgy.yaml`, `pgy.yml`, `.pgy.yaml`, `.pgy.yml` | config file |
 | `--quiet`, `--verbose`, `--json` | `PGY_QUIET=1`, `PGY_VERBOSE=1`, `PGY_JSON=1` | | |
 | `--strict` | `PGY_STRICT=1` | off | for CI: fail on the findings in `ci.fail_on` (see [Strict mode](#strict-mode)) |
+| `pgy migrate --single-transaction` | `PGY_SINGLE_TRANSACTION=1` | off | apply all pending migrations in one transaction (see [Applying migrations in one transaction](#applying-migrations-in-one-transaction)); `migrate.single_transaction` in the config |
 
 A config file uses the same names:
 
@@ -128,7 +129,7 @@ migrations_table: pgy.migrations
 buffer: ./.pgy.buffer.sql
 ```
 
-It also takes the `ci:` and `policy:` blocks described under [Strict mode](#strict-mode), the `prune:` block described under [Unsafe changes and pruning](#unsafe-changes-and-pruning), and the `external:` block below.
+It also takes the `ci:` and `policy:` blocks described under [Strict mode](#strict-mode), the `prune:` block described under [Unsafe changes and pruning](#unsafe-changes-and-pruning), the `migrate:` block described under [Applying migrations in one transaction](#applying-migrations-in-one-transaction), and the `external:` block below.
 
 ### External objects
 
@@ -204,8 +205,8 @@ policy:
 | `pgy diff [--unsafe] [--prune] [--split[=dir]] [--from-empty] [--strict-expressions]` | Writes the SQL that brings the database to the YAML. Exits 2 when there are changes. `--from-empty` plans against an empty database without connecting. `--strict-expressions` compares every declared expression through the server, not only those the text comparison can't settle, which takes longer (see [How expressions are compared](docs/schema.md#how-expressions-are-compared)). Warnings about locks and schema problems go to stderr (`--no-warnings` silences them). An error `pgy validate` would report fails it with exit 1, and nothing is written. |
 | `pgy buffer [--stat] [--clear]` | Prints, summarises or deletes the buffer. |
 | `pgy commit NAME` | Turns the buffer into `migrations/NNNN_NAME.sql` with a checksum header. Some changes add files around it: `NNNN_NAME_extension_updates.sql` first for extension updates, `NNNN_NAME_enum_values.sql` before it for new enum labels, and `NNNN_NAME_concurrent.sql` after it for statements that must run outside a transaction. A split buffer writes several groups. Warns when a schema file changed after `pgy diff` wrote the buffer. |
-| `pgy migrate [--dry-run] [--until N] [--limit N] [--lock-timeout D] [--statement-timeout D] [--retries N] [--retry-wait D]` | Applies pending migrations in order, each in its own transaction, after verifying checksums. `--retries` retries a migration that failed to get a lock. |
-| `pgy status [--json]` | Shows the current, last and pending migrations, and history warnings. Exits 2 when some are pending. |
+| `pgy migrate [--dry-run] [--until N] [--limit N] [--lock-timeout D] [--statement-timeout D] [--retries N] [--retry-wait D] [--single-transaction]` | Applies pending migrations in order, each in its own transaction, after verifying checksums. `--retries` retries a migration that failed to get a lock. `--single-transaction` applies them all in one transaction instead (see [Applying migrations in one transaction](#applying-migrations-in-one-transaction)). |
+| `pgy status [--json]` | Shows the current, last and pending migrations, and history warnings. Exits 2 when some are pending. Notes when `pgy migrate` would apply them in a single transaction (`single_transaction` in `--json`). |
 | `pgy init` | Creates the migrations table. `migrate` and `status` also create it when it is missing. Only what is missing is created: a role without `CREATE` on the database can use a migrations table in a schema it owns (`--migrations-table app.pgy_migrations`), and one that already exists needs no `CREATE` privilege at all. |
 | `pgy mark-applied --force NAME` | Records migrations up to NAME as applied without running them, and removes later records. |
 
@@ -282,6 +283,24 @@ Each migration normally runs in its own transaction. A migration whose leading c
 A plan that adds enum labels likewise puts the `ALTER TYPE ... ADD VALUE` statements in a migration of their own, numbered before the rest. PostgreSQL rejects a new label until the transaction that added it commits, and this lets the main migration use it in defaults, checks, indexes, views, partitions and `data:` rows.
 
 A migration whose leading comment lines include `-- pgy:new-session` runs each statement outside a transaction as the first statement of a connection opened for it, with `--lock-timeout` and `--statement-timeout` passed as connection parameters, and is recorded once every statement succeeded. `pgy diff` puts `ALTER EXTENSION ... UPDATE` into such a migration, numbered before the rest, because some extensions (TimescaleDB) accept an update only as the first statement of a session (see [Updating extensions](docs/schema.md#updating-extensions)). Like no-transaction migrations, these are not retried by `--retries`.
+
+### Applying migrations in one transaction
+
+Each migration normally commits on its own, so between two migrations of one change, such as the files `pgy diff --split` writes, running clients see a state nobody declared. `pgy migrate --single-transaction` applies all pending migrations in one transaction instead, recording each in the migrations table as usual: either all of them are applied or none is. To make it the default, set it in the config, or with `PGY_SINGLE_TRANSACTION=1`; `--single-transaction=false` turns it off for one run.
+
+```yaml
+migrate:
+  single_transaction: true
+```
+
+The advisory lock is held as usual, `--until` and `--limit` choose the pending migrations as usual, and `--lock-timeout` and `--statement-timeout` apply to the whole transaction. Before anything runs, pgy verifies the checksums of all pending migrations and refuses, naming the file and the statement, when one of them can't run in a transaction:
+
+- a migration marked `-- pgy:no-transaction` or `-- pgy:new-session`, such as the `_concurrent` and `_extension_updates` migrations `pgy commit` writes;
+- a statement PostgreSQL refuses inside a transaction block: `VACUUM`, `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX ... CONCURRENTLY`, `REINDEX SCHEMA`/`DATABASE`/`SYSTEM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `ALTER DATABASE ... SET TABLESPACE`, `ALTER SYSTEM`, `DETACH PARTITION ... CONCURRENTLY`, `CLUSTER` without a table, `DISCARD ALL`, `CREATE SUBSCRIPTION` unless `create_slot` or `connect` is false, and `ALTER SUBSCRIPTION` that refreshes publications;
+- `BEGIN`, `COMMIT`, `ROLLBACK` and other transaction control statements, which would end the transaction early;
+- `ALTER TYPE ... ADD VALUE` followed by a statement that uses the new value, since PostgreSQL rejects a new enum value until the transaction that added it commits. pgy looks for the value's string literal in the later statements, `DO` blocks and `LANGUAGE sql` routine bodies, so an unrelated string equal to the value also triggers the refusal.
+
+`pgy migrate --dry-run --single-transaction` runs the same checks, and says on stderr that the migrations would run in one transaction. To get past a refused migration, apply the ones before it with `--until`, then the rest without `--single-transaction`. What the checks don't catch (`DROP SUBSCRIPTION` of a subscription with a replication slot, a procedure that commits, a trigger event still pending when a later statement alters its table) fails when it runs, and rolls back every migration of the run. A failure names the file, the statement's number and its text. `--retries` retries the whole transaction after a lock timeout or deadlock. The locks every migration takes are held until the last one commits, so a long run blocks more of the database for longer, and many migrations together may need a larger `max_locks_per_transaction`.
 
 ## Grouped migrations
 

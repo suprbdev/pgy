@@ -47,10 +47,11 @@ Exit codes:
             if cfg.JSON {
                 enc := json.NewEncoder(os.Stdout)
                 enc.SetIndent("", "  ")
-                if err := enc.Encode(map[string]any{"current": current, "last": last, "applied": len(applied), "pending": pending, "warnings": warnings}); err != nil { return err }
+                if err := enc.Encode(map[string]any{"current": current, "last": last, "applied": len(applied), "pending": pending, "warnings": warnings, "single_transaction": cfg.SingleTransaction}); err != nil { return err }
             } else {
                 for _, w := range warnings { fmt.Fprintln(os.Stderr, "warning:", w) }
                 fmt.Printf("current: %s\nlast: %s\npending: %d\n", current, last, len(pending))
+                if cfg.SingleTransaction && len(pending) > 0 { fmt.Println("mode: single transaction") }
             }
             if len(pending) > 0 { return &exitCodeError{code: 2} }
             return nil
