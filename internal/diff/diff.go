@@ -3697,6 +3697,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
                 }
                 sort.Strings(colNames)
                 sort.SliceStable(colNames, func(i, j int) bool { return indexOf(readdedColumns[fq], colNames[i]) < 0 && indexOf(readdedColumns[fq], colNames[j]) >= 0 })
+                colNames = generatedAfterInputs(colNames, dt, func(cn string) bool { return lt.Columns[cn] == nil })
                 for _, cn := range colNames {
                     c := dt.Columns[cn]
                     lc, ok := lt.Columns[cn]
