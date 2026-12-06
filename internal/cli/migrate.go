@@ -27,10 +27,16 @@ func cmdMigrate() *cobra.Command {
     var statementTimeout string
     var retries int
     var retryWait time.Duration
+    var singleTransaction bool
     c := &cobra.Command{
         Use:   "migrate",
         Short: "Apply pending migrations",
         Long: `Apply pending migrations to the database.
+
+Each migration runs in its own transaction. With --single-transaction (or
+migrate.single_transaction in the config) all pending migrations run in one
+transaction: either all of them are applied or none is. Migrations that
+cannot run in a transaction are refused before anything runs.
 
 Exit codes:
   0  Success (migrations applied, or already up to date)
@@ -39,6 +45,7 @@ Exit codes:
         RunE: func(cmd *cobra.Command, args []string) error {
             ctx := cmd.Context()
             cfg := FromContext(ctx)
+            if !cmd.Flags().Changed("single-transaction") { singleTransaction = cfg.SingleTransaction }
             if cfg.DSN == "" { return fmt.Errorf("--dsn or PGY_DSN is required") }
             pool, err := db.Connect(ctx, cfg.DSN)
             if err != nil { return err }
@@ -63,6 +70,19 @@ Exit codes:
                 if limit > 0 && len(out) > limit { out = out[:limit] }
                 return out, nil
             }
+            lt, st := firstNonEmpty(lockTimeout, cfg.Migrate.LockTimeout), firstNonEmpty(statementTimeout, cfg.Migrate.StatementTimeout)
+            loadAll := func(toApply []string) ([]db.Migration, error) {
+                ms := []db.Migration{}
+                for _, f := range toApply {
+                    m, err := loadMigration(f, schemaName+"."+tableName, lt, st)
+                    if err != nil { return nil, err }
+                    ms = append(ms, m)
+                }
+                if err := db.CheckSingleTransaction(ms); err != nil {
+                    return nil, fmt.Errorf("--single-transaction: %w", err)
+                }
+                return ms, nil
+            }
 
             if dryRun {
                 applied, err := db.LoadApplied(ctx, pool, schemaName, tableName)
@@ -70,6 +90,10 @@ Exit codes:
                 printHistoryWarnings(allFiles, applied)
                 toApply, err := pending()
                 if err != nil { return err }
+                if singleTransaction && len(toApply) > 0 {
+                    if _, err := loadAll(toApply); err != nil { return err }
+                    if !cfg.Quiet { fmt.Fprintln(os.Stderr, "the pending migrations would be applied in a single transaction") }
+                }
                 for _, f := range toApply { fmt.Println(f) }
                 if len(toApply) == 0 && !cfg.Quiet { fmt.Println("no pending migrations") }
                 if len(toApply) > 0 { return &exitCodeError{code: 2} }
@@ -83,26 +107,12 @@ Exit codes:
                 toApply, err := pending()
                 if err != nil { return err }
                 if len(toApply) == 0 && !cfg.Quiet { fmt.Println("no pending migrations") }
-                for _, f := range toApply {
-                    b, err := os.ReadFile(f)
-                    if err != nil { return err }
-                    sum := checksumBody(b)
-                    if hx := parseChecksumHeader(string(b)); hx != "" && hx != sum {
-                        return fmt.Errorf("checksum mismatch for %s", f)
-                    }
-                    base := filepath.Base(f)
-                    m := db.Migration{
-                        SQL: string(b), Name: base, Checksum: sum,
-                        LockTimeout: firstNonEmpty(lockTimeout, cfg.Migrate.LockTimeout), StatementTimeout: firstNonEmpty(statementTimeout, cfg.Migrate.StatementTimeout),
-                        RecordIn: schemaName + "." + tableName,
-                        NoTransaction: db.HasNoTransactionDirective(string(b)),
-                        NewSession: db.HasNewSessionDirective(string(b)),
-                    }
+                withRetries := func(label string, canRetry bool, apply func() error) error {
                     wait := retryWait
                     for attempt := 0; ; attempt++ {
-                        err = db.ApplyMigration(ctx, pool, m)
-                        if err == nil || m.NoTransaction || m.NewSession || attempt >= retries || !isLockFailure(err) { break }
-                        fmt.Fprintf(os.Stderr, "%s: %v; retrying in %s (%d/%d)\n", base, err, wait, attempt+1, retries)
+                        err := apply()
+                        if err == nil || !canRetry || attempt >= retries || !isLockFailure(err) { return err }
+                        fmt.Fprintf(os.Stderr, "%s: %v; retrying in %s (%d/%d)\n", label, err, wait, attempt+1, retries)
                         select {
                         case <-ctx.Done():
                             return ctx.Err()
@@ -110,8 +120,23 @@ Exit codes:
                         }
                         if wait *= 2; wait > 30*time.Second { wait = 30 * time.Second }
                     }
+                }
+                if singleTransaction && len(toApply) > 0 {
+                    ms, err := loadAll(toApply)
+                    if err != nil { return err }
+                    err = withRetries("single transaction", true, func() error { return db.ApplyMigrations(ctx, pool, ms, lt, st) })
+                    if err != nil { return fmt.Errorf("%w; the single transaction was rolled back, so no migration was applied", err) }
+                    if !cfg.Quiet {
+                        for _, m := range ms { fmt.Printf("applied %s\n", m.Name) }
+                    }
+                    return nil
+                }
+                for _, f := range toApply {
+                    m, err := loadMigration(f, schemaName+"."+tableName, lt, st)
+                    if err != nil { return err }
+                    err = withRetries(m.Name, !m.NoTransaction && !m.NewSession, func() error { return db.ApplyMigration(ctx, pool, m) })
                     if err != nil { return fmt.Errorf("%s: %w", f, err) }
-                    if !cfg.Quiet { fmt.Printf("applied %s\n", base) }
+                    if !cfg.Quiet { fmt.Printf("applied %s\n", m.Name) }
                 }
                 return nil
             })
@@ -124,7 +149,26 @@ Exit codes:
     c.Flags().StringVar(&statementTimeout, "statement-timeout", "", "SET statement_timeout (e.g. 30s); default: the config's policy.statement_timeout")
     c.Flags().IntVar(&retries, "retries", 0, "Retry a migration up to N times when it fails to get a lock (lock_timeout or deadlock); migrations without a transaction are not retried")
     c.Flags().DurationVar(&retryWait, "retry-wait", 2*time.Second, "Wait before the first retry; doubled after each retry, up to 30s")
+    c.Flags().BoolVar(&singleTransaction, "single-transaction", false, "Apply all pending migrations in one transaction, so that all or none of them are applied; default: PGY_SINGLE_TRANSACTION, then the config's migrate.single_transaction")
     return c
+}
+
+// loadMigration reads migration file f, verifies its checksum header and
+// returns it to be recorded in recordIn with the given timeouts.
+func loadMigration(f, recordIn, lockTimeout, statementTimeout string) (db.Migration, error) {
+    b, err := os.ReadFile(f)
+    if err != nil { return db.Migration{}, err }
+    sum := checksumBody(b)
+    if hx := parseChecksumHeader(string(b)); hx != "" && hx != sum {
+        return db.Migration{}, fmt.Errorf("checksum mismatch for %s", f)
+    }
+    return db.Migration{
+        SQL: string(b), Name: filepath.Base(f), Checksum: sum,
+        LockTimeout: lockTimeout, StatementTimeout: statementTimeout,
+        RecordIn: recordIn,
+        NoTransaction: db.HasNoTransactionDirective(string(b)),
+        NewSession: db.HasNewSessionDirective(string(b)),
+    }, nil
 }
 
 // readMigrationFiles returns the .sql files in dir in name order. Two files

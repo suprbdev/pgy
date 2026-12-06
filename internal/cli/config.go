@@ -29,6 +29,14 @@ type FileConfig struct {
     Policy        *PolicyConfig `yaml:"policy"`
     Prune         *PruneConfig `yaml:"prune"`
     External      *ExternalConfig `yaml:"external"`
+    Migrate       *MigrateConfig `yaml:"migrate"`
+}
+
+// MigrateConfig is the migrate: block: defaults for pgy migrate.
+type MigrateConfig struct {
+    // SingleTransaction makes pgy migrate apply all pending migrations in
+    // one transaction, as --single-transaction does.
+    SingleTransaction *bool `yaml:"single_transaction"`
 }
 
 // PruneConfig is the prune: block: what pgy diff --unsafe --prune leaves
