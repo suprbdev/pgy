@@ -3260,7 +3260,13 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
         plan.Creates = append(plan.Creates, inCurrentDatabase("alter database %I ", c))
         if setsSearchPath(c) { plan.Creates = append(plan.Creates, c+";") }
     }
-    memberData, dataWrites, dataDeletes := planData(live, desired, prune, settled)
+    dataSettled, laterData := settled, func(string) bool { return false }
+    if settled != nil && opts.LaterRows != nil { dataSettled = func(fq string) bool { return settled(fq) && !opts.LaterRows(fq) } }
+    if prune && settled == nil {
+        referenced := referencedByDrops(live, desired)
+        laterData = func(fq string) bool { return len(referenced[fq]) > 0 }
+    }
+    memberData, dataWrites, dataDeletes, lateDataDeletes := planData(live, desired, prune, dataSettled, laterData)
     dataFirst, dataTriggers := dataFirstTables(live, desired), []string{}
     triggersOf := func(fq string) *[]string {
         if dataFirst[fq] { return &dataTriggers }
@@ -3815,7 +3821,8 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     }
     if opts.Unsafe && opts.Prune {
         early, late, pruneWarnings := planPrune(live, desired, opts.MigrationsTable, plan.Drops, nil)
-        plan.Drops = append(append(early, plan.Drops...), late...)
+        plan.Drops = append(append(append(early, plan.Drops...), late...), lateDataDeletes...)
+        if len(lateDataDeletes) > 0 && dataDefersEvents(live, desired) { plan.Drops = append(plan.Drops, "set constraints all immediate;") }
         plan.Warnings = append(plan.Warnings, pruneWarnings...)
         _, inheritWarnings := keptInheritanceChildren(live, desired, opts.MigrationsTable)
         plan.Warnings = append(plan.Warnings, inheritWarnings...)

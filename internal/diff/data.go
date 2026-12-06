@@ -901,7 +901,8 @@ func dataTableOrder(desired *schema.Database) []string {
 // differing columns for changed ones, in foreign key order, and, when
 // prune is set, DELETE (in reverse order) for live rows the YAML does not
 // declare, except in external tables and, when settled is set (see
-// Options.Settled), in the tables it does not accept. A changed key column
+// Options.Settled), in the tables it does not accept. The deletes of the
+// tables late accepts are returned in lateDeletes instead. A changed key column
 // is one whose live value equals the declared one in the column's type but
 // is written differently, and is rewritten like any other column. A table
 // created by this plan gets all of its rows
@@ -919,7 +920,7 @@ func dataTableOrder(desired *schema.Database) []string {
 // the extension keeps a table of), as pg_dump restores them, so that what
 // the extension adds then finds the declared rows and the sequence past
 // them. Their inserts skip a row whose key the extension added after all.
-func planData(live *Live, desired *schema.Database, prune bool, settled func(string) bool) (early, writes, deletes []string) {
+func planData(live *Live, desired *schema.Database, prune bool, settled, late func(string) bool) (early, writes, deletes, lateDeletes []string) {
     order := dataTableOrder(desired)
     for _, fq := range order {
         dt := desired.Tables[fq]
@@ -986,12 +987,14 @@ func planData(live *Live, desired *schema.Database, prune bool, settled func(str
             ld := live.TableData[fq]
             if ld == nil || desired.External.HasRelation(fq) || settled != nil && !settled(fq) { continue }
             key := desired.Tables[fq].DataKey()
+            out := &deletes
+            if late != nil && late(fq) { out = &lateDeletes }
             for _, ex := range ld.Extra {
-                deletes = append(deletes, fmt.Sprintf("delete from %s where %s;", dataTarget(fq, partitioned(live, desired.Tables[fq], fq)), dataKeyWhere(key, ld.KeyEquals, ld.KeyTypes, func(k string) string { return quoteString(ex[k]) })))
+                *out = append(*out, fmt.Sprintf("delete from %s where %s;", dataTarget(fq, partitioned(live, desired.Tables[fq], fq)), dataKeyWhere(key, ld.KeyEquals, ld.KeyTypes, func(k string) string { return quoteString(ex[k]) })))
             }
         }
     }
-    return early, writes, deletes
+    return early, writes, deletes, lateDeletes
 }
 
 // dataFirstTables returns the tables the plan creates and inserts data rows

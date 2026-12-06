@@ -98,6 +98,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     ix := newIndex(full)
     ordered := order(groups, files, ix)
     settledIn := settledGroups(ordered, files)
+    laterRows := rowsAfterLaterDrops(live, full, settledIn)
 
     steps := []Step{}
     included := map[string]bool{}
@@ -155,6 +156,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
         if !last {
             step := i
             stepOpts.Settled = func(rel string) bool { at, ok := settledIn[rel]; return ok && at == step }
+            stepOpts.LaterRows = func(rel string) bool { return laterRows[rel] }
         }
         p := diff.PlanWith(diff.Simulate(live, prev, dropped...), cur, stepOpts)
         p.Warnings = append(pending, diff.KeepExisting(p.Warnings, live, full)...)
@@ -187,6 +189,23 @@ func settledGroups(groups []Group, files map[string]*schema.Database) map[string
             for _, r := range declared(files[f]) {
                 if r.kind == kindTable || r.kind == kindView { out[r.key] = gi }
             }
+        }
+    }
+    return out
+}
+
+// rowsAfterLaterDrops returns the tables whose undeclared data rows a split
+// plan deletes in its last step rather than in the group settling them (see
+// settledGroups): those a foreign key references that a later group drops,
+// on a table no file declares or on a table a later group settles (see
+// diff.ReferencedByDrops).
+func rowsAfterLaterDrops(live *diff.Live, full *schema.Database, settledIn map[string]int) map[string]bool {
+    out := map[string]bool{}
+    for table, referencing := range diff.ReferencedByDrops(live, full) {
+        at, ok := settledIn[table]
+        if !ok { continue }
+        for _, r := range referencing {
+            if dropAt, declared := settledIn[r]; !declared || dropAt > at { out[table] = true }
         }
     }
     return out

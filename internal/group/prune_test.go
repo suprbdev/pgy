@@ -254,3 +254,103 @@ func TestSplitPruneRoutineUsedByEarlierTriggerDrop(t *testing.T) {
         }
     }
 }
+
+const pruneSource = `
+schema public:
+  table source:
+    columns:
+      key: {type: text, primaryKey: true}
+    data:
+      rows:
+        - {key: new}
+`
+
+func sourceLive() *diff.Live {
+    live := pruneLive()
+    delete(live.Tables, "public.parent")
+    delete(live.Tables, "public.child")
+    source := pkTable(map[string]*diff.LiveColumn{"key": {Type: "text"}}, "source_pkey")
+    source.ConstraintDefs["source_pkey"] = "PRIMARY KEY (key)"
+    live.Tables["public.source"] = source
+    dem := pkTable(map[string]*diff.LiveColumn{"id": {Type: "integer"}, "source_key": {Type: "text", Nullable: true}}, "dem_pkey")
+    dem.Constraints["source_key_fk"] = true
+    dem.ConstraintDefs["source_key_fk"] = "FOREIGN KEY (source_key) REFERENCES source(key) ON DELETE RESTRICT"
+    live.Tables["public.dem"] = dem
+    live.TableData = map[string]*diff.LiveTableData{"public.source": {Extra: []map[string]string{{"key": "old"}}}}
+    return live
+}
+
+const sourceDelete = `delete from only "public"."source" where "key" = 'old';`
+
+func assertBefore(t *testing.T, stmts []string, first, then string) {
+    t.Helper()
+    i, j := indexOf(stmts, first), indexOf(stmts, then)
+    if i < 0 || j < 0 || i > j { t.Fatalf("%s must come before %s:\n%s", first, then, strings.Join(stmts, "\n")) }
+}
+
+func indexOf(stmts []string, s string) int {
+    for i, got := range stmts {
+        if got == s { return i }
+    }
+    return -1
+}
+
+func TestSplitPruneDataRowsAfterReferencingTableDrop(t *testing.T) {
+    _, p := writeSchemas(t, map[string]string{"a_source.yaml": pruneSource, "b_other.yaml": pruneOther})
+    steps := planPruned(t, sourceLive(), p("a_source.yaml", "b_other.yaml"))
+    drop := `drop table "public"."dem";`
+    if got := stepOf(t, steps, sourceDelete); got != "b_other" {
+        t.Fatalf("the row delete waits for the drop of dem in the last group, got %q:\n%s", got, Render(steps))
+    }
+    if got := stepOf(t, steps, drop); got != "b_other" { t.Fatalf("dem is dropped in the last group, got %q", got) }
+    assertBefore(t, steps[len(steps)-1].Plan.Drops, drop, sourceDelete)
+}
+
+func TestSplitPruneDataRowsAfterReferencingForeignKeyDrop(t *testing.T) {
+    dem := `
+schema public:
+  table dem:
+    columns:
+      id: {type: integer, primaryKey: true}
+      source_key: {type: text, nullable: true}
+`
+    _, p := writeSchemas(t, map[string]string{"a.yaml": pruneSource, "b.yaml": dem, "c.yaml": pruneOther})
+    steps := planPruned(t, sourceLive(), p("a.yaml", "b.yaml", "c.yaml"))
+    if got := stepOf(t, steps, `alter table "public"."dem" drop constraint "source_key_fk";`); got != "b" {
+        t.Fatalf("the foreign key drop belongs to b, the file declaring dem, got %q:\n%s", got, Render(steps))
+    }
+    if got := stepOf(t, steps, sourceDelete); got != "c" {
+        t.Fatalf("the row delete waits for b's foreign key drop, got %q:\n%s", got, Render(steps))
+    }
+}
+
+func TestSplitPruneDataRowsBeforeKeptReference(t *testing.T) {
+    dem := `
+schema public:
+  table dem:
+    columns:
+      id: {type: integer, primaryKey: true}
+      source_key: {type: text, nullable: true}
+    foreignKeys:
+      source_key_fk: {columns: [source_key], references: {table: source, columns: [key]}, onDelete: restrict}
+    dependsOn: [table source]
+`
+    for name, files := range map[string]map[string]string{
+        "no reference": {"a.yaml": pruneSource, "b.yaml": pruneOther},
+        "kept foreign key": {"a.yaml": pruneSource, "b.yaml": dem, "c.yaml": pruneOther},
+    } {
+        t.Run(name, func(t *testing.T) {
+            _, p := writeSchemas(t, files)
+            live := sourceLive()
+            paths := p("a.yaml", "b.yaml", "c.yaml")
+            if len(files) == 2 {
+                delete(live.Tables, "public.dem")
+                paths = p("a.yaml", "b.yaml")
+            }
+            steps := planPruned(t, live, paths)
+            if got := stepOf(t, steps, sourceDelete); got != "a" {
+                t.Fatalf("nothing dropped references source, so its row delete stays in a, got %q:\n%s", got, Render(steps))
+            }
+        })
+    }
+}
