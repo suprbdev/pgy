@@ -77,6 +77,41 @@ func TestDataFromSnapshot(t *testing.T) {
 	}
 }
 
+func TestDataPruneDeletesAfterReferencingDrops(t *testing.T) {
+	live := Simulate(emptyLive(), dataDB())
+	live.TableData["app.plan"] = &LiveTableData{Changed: map[int][]string{}, Extra: []map[string]string{{"code": "old"}}}
+	live.Tables["app.legacy"] = &LiveTable{
+		Columns:        map[string]*LiveColumn{"plan": {Type: "text"}},
+		Constraints:    map[string]bool{"legacy_plan_fk": true},
+		ConstraintDefs: map[string]string{"legacy_plan_fk": "FOREIGN KEY (plan) REFERENCES app.plan(code) ON DELETE CASCADE"},
+	}
+	feature := live.Tables["app.feature"]
+	feature.Constraints["feature_old_fk"] = true
+	feature.ConstraintDefs["feature_old_fk"] = "FOREIGN KEY (plan) REFERENCES app.plan(code)"
+	drops := PlanWith(live, dataDB(), Options{Unsafe: true, Prune: true}).Drops
+	pos := func(stmt string) int {
+		for i, s := range drops {
+			if s == stmt { return i }
+		}
+		t.Fatalf("missing %s in:\n%s", stmt, strings.Join(drops, "\n"))
+		return -1
+	}
+	del := pos(`delete from only "app"."plan" where "code" = 'old';`)
+	if fk, table := pos(`alter table "app"."feature" drop constraint "feature_old_fk";`), pos(`drop table "app"."legacy";`); fk > del || table > del {
+		t.Errorf("the referencing foreign key and table are dropped before the row delete:\n%s", strings.Join(drops, "\n"))
+	}
+}
+
+func TestDataPruneDeletesBeforeUnrelatedTableDrop(t *testing.T) {
+	live := Simulate(emptyLive(), dataDB())
+	live.TableData["app.plan"] = &LiveTableData{Changed: map[int][]string{}, Extra: []map[string]string{{"code": "old"}}}
+	live.Tables["app.legacy"] = &LiveTable{Columns: map[string]*LiveColumn{"plan": {Type: "text"}}}
+	drops := PlanWith(live, dataDB(), Options{Unsafe: true, Prune: true}).Drops
+	if want := []string{`delete from only "app"."plan" where "code" = 'old';`, `drop table "app"."legacy";`}; strings.Join(drops, "\n") != strings.Join(want, "\n") {
+		t.Errorf("with nothing dropped referencing plan, its rows go first:\n%s", strings.Join(drops, "\n"))
+	}
+}
+
 func TestDataSQLConvertsMapsToTheColumnType(t *testing.T) {
 	dt := &schema.Table{Columns: map[string]*schema.Column{"p": {Type: "app.pair"}, "ps": {Type: "app.pair[]"}, "inherited": {}}}
 	for _, c := range []struct {

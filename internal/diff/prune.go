@@ -2,6 +2,7 @@ package diff
 
 import (
     "fmt"
+    "regexp"
     "sort"
     "strings"
 
@@ -57,6 +58,59 @@ type Options struct {
     // column something outside these relations still uses, is left without
     // a warning to the step that plans the whole schema.
     Settled func(relation string) bool
+    // LaterRows, with Settled, accepts the settled tables whose undeclared
+    // data rows the step leaves to the step that plans the whole schema,
+    // since a table or foreign key a later step drops may still reference
+    // them (see ReferencedByDrops).
+    LaterRows func(relation string) bool
+}
+
+// ReferencedByDrops returns the tables whose live data rows --prune deletes
+// planning desired (see planData) that a foreign key the plan drops
+// references, each with the tables holding such foreign keys, sorted: live
+// tables desired does not declare, and declared tables whose foreign key
+// desired no longer declares. The rows are deleted once those drops have
+// run, so that a RESTRICT or NO ACTION foreign key does not reject the
+// delete and a cascading one does not act on rows about to go anyway.
+func ReferencedByDrops(live *Live, desired *schema.Database) map[string][]string {
+    if live == nil || desired == nil { return nil }
+    live, _ = applyRenames(live, desired)
+    return referencedByDrops(live, desired)
+}
+
+// referencedByDrops is ReferencedByDrops for a live database the renames of
+// desired have already been applied to.
+func referencedByDrops(live *Live, desired *schema.Database) map[string][]string {
+    var targets []string
+    for _, fq := range sortedKeys(live.TableData) {
+        dt, ld := desired.Tables[fq], live.TableData[fq]
+        if dt != nil && dt.Data != nil && ld != nil && len(ld.Extra) > 0 && !desired.External.HasRelation(fq) { targets = append(targets, fq) }
+    }
+    if len(targets) == 0 { return nil }
+    type droppedFK struct{ table, def string }
+    var fks []droppedFK
+    for _, r := range sortedKeys(live.Tables) {
+        lt := live.Tables[r]
+        if lt == nil || live.ExtensionMembers["rel:"+r] || desired.External.HasRelation(r) { continue }
+        dt := desired.Tables[r]
+        if dt == nil && lt.IsPartition || dt != nil && dt.AttributeOnly() { continue }
+        var pruned map[string]bool
+        if dt != nil { pruned = droppedObjects(pruneTableObjects(r, dt, lt)) }
+        for _, name := range sortedKeys(lt.ConstraintDefs) {
+            def := lt.ConstraintDefs[name]
+            if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(def)), "FOREIGN KEY") { continue }
+            if dt == nil || pruned["alter table "+pqIdent(r)+" drop constraint "+quoteIdent(name)] { fks = append(fks, droppedFK{r, def}) }
+        }
+    }
+    out := map[string][]string{}
+    for _, fq := range targets {
+        refs := regexp.MustCompile(`REFERENCES ` + relationPattern(fq) + `\(`)
+        for _, fk := range fks {
+            if !refs.MatchString(fk.def) { continue }
+            if n := len(out[fq]); n == 0 || out[fq][n-1] != fk.table { out[fq] = append(out[fq], fk.table) }
+        }
+    }
+    return out
 }
 
 // planPrune returns the DROP statements for live objects the desired schema

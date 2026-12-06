@@ -349,3 +349,74 @@ schema app:
 		t.Errorf("kind keeps one row, got %d (%v)", rows, err)
 	}
 }
+
+func TestIntegrationPruneDataRowsAfterReferencingDrops(t *testing.T) {
+	admin := connect(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	files := map[string]string{
+		"a.yml": "schema public:\n  table source:\n    columns:\n      key: {type: text, primaryKey: true}\n    data:\n      rows:\n        - {key: new}\n",
+		"b.yml": "schema public:\n  table keep:\n    columns:\n      id: {type: integer, primaryKey: true}\n      source_key: {type: text, nullable: true}\n",
+		"c.yml": "schema public:\n  table other:\n    columns:\n      id: {type: integer, primaryKey: true}\n",
+	}
+	var paths []string
+	for _, name := range []string{"a.yml", "b.yml", "c.yml"} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(files[name]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+	full, err := schema.LoadAndMerge(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := diff.Options{Unsafe: true, Prune: true}
+	for _, split := range []bool{true, false} {
+		t.Run(fmt.Sprintf("split=%v", split), func(t *testing.T) {
+			pool := freshDatabase(t, admin, "pgytest_prune_row_order")
+			if _, err := pool.Exec(ctx, `
+				create table source (key text primary key);
+				insert into source values ('old'), ('new');
+				create table other (id integer primary key);
+				create table dem (id integer primary key, source_key text references source (key) on delete restrict);
+				insert into dem values (1, 'old');
+				create table keep (id integer primary key, source_key text, constraint keep_source_fk foreign key (source_key) references source (key) on delete restrict);
+				insert into keep values (1, 'old');`); err != nil {
+				t.Fatal(err)
+			}
+			introspect := func() *diff.Live {
+				live, err := diff.Introspect(ctx, pool)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := diff.IntrospectDataWith(ctx, pool, live, full, opts); err != nil {
+					t.Fatal(err)
+				}
+				return live
+			}
+			steps := []group.Step{{Name: "all", Plan: diff.PlanWith(introspect(), full, opts)}}
+			if split {
+				groups, err := group.Split(paths, group.ModeFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if steps, err = group.Plan(introspect(), paths, groups, opts); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, s := range steps {
+				if err := db.ApplyInTx(ctx, pool, diff.Render(s.Plan)); err != nil {
+					t.Fatalf("step %s: %v\n%s", s.Name, err, group.Render(steps))
+				}
+			}
+			if rest := diff.Render(diff.PlanWith(introspect(), full, opts)); rest != "" {
+				t.Errorf("the migrations must converge, left:\n%s", rest)
+			}
+			var keys string
+			if err := pool.QueryRow(ctx, "select string_agg(key, ',') from source").Scan(&keys); err != nil || keys != "new" {
+				t.Errorf("source keeps only the declared row, got %q (%v)", keys, err)
+			}
+		})
+	}
+}
