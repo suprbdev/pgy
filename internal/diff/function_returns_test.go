@@ -20,7 +20,29 @@ func TestReturnsChanged(t *testing.T) {
 		{"varchar(20)", "character varying", false},
 		{"app.status", "status", false},
 		{"numeric(12,2)[]", "numeric[]", false},
-		{"table(id int)", "TABLE(id bigint)", false},
+		{"float(10)", "real", false},
+		{"interval day to second", "interval", false},
+		{"int array", "integer[]", false},
+		{"table(id int)", "TABLE(id bigint)", true},
+		{"table(id int)", "TABLE(id integer)", false},
+		{"TABLE (\n  id int,\n  at timestamptz(3)\n)", "TABLE(id integer, at timestamp with time zone)", false},
+		{"table(id int, -- the key, unique\n at date /* day */)", "TABLE(id integer, at date)", false},
+		{"table(s app.status, p public.kind[])", "TABLE(s status, p kind[])", false},
+		{"table(n numeric(10,2), v varchar(5), c char(3), f float(10), d dec(3,1), a int array)", "TABLE(n numeric, v character varying, c character, f real, d numeric, a integer[])", false},
+		{"table(id app.t.id%type, n int)", "TABLE(id integer, n integer)", false},
+		{"table(id app.t.id%type, n int)", "TABLE(id integer, n bigint)", true},
+		{"table(ID int)", "TABLE(id integer)", false},
+		{"table(\"ID\" int)", "TABLE(\"ID\" integer)", false},
+		{"table(\"ID\" int)", "TABLE(id integer)", true},
+		{"table(\"a, b(\" int, \"q\"\"q\" text)", "TABLE(\"a, b(\" integer, \"q\"\"q\" text)", false},
+		{"table(a int, b int)", "integer", true},
+		{"int", "TABLE(a integer)", true},
+		{"setof int", "TABLE(a integer)", true},
+		{"table(a int, b int)", "TABLE(a integer)", true},
+		{"table(a int)", "TABLE(a integer, b integer)", true},
+		{"table(b int)", "TABLE(a integer)", true},
+		{"table(b int, a int)", "TABLE(a integer, b integer)", true},
+		{"table(a int)", "", false},
 		{"int", "", false},
 		{"trigger", "trigger", false},
 	} {
@@ -60,6 +82,51 @@ func TestFunctionReturnTypeChangeRecreates(t *testing.T) {
 	}
 	if live.FunctionDefs[normalizeFunctionSignature(sig)] == nil {
 		t.Error("planning must not modify the caller's live snapshot")
+	}
+}
+
+func TestFunctionReturnsTableChangeRecreates(t *testing.T) {
+	const sig = "app.f()"
+	for _, c := range []struct{ live, desired string }{
+		{"integer", "table(a integer, b integer)"},
+		{"TABLE(a integer)", "table(b integer)"},
+		{"TABLE(a integer)", "integer"},
+	} {
+		live := emptyLive()
+		live.Schemas["app"] = true
+		live.Functions[sig] = true
+		live.FunctionDefs[sig] = &LiveFunction{Signature: sig, Kind: "f", Body: "select 1", Returns: c.live, Language: "sql", Volatility: "volatile", Security: "invoker", Parallel: "unsafe", Cost: 100, Rows: defaultFunctionRows(c.live)}
+		live.FunctionPublicExec[sig] = true
+		d := &schema.Database{Tables: map[string]*schema.Table{}, Functions: map[string]*schema.Function{
+			sig: {Name: "f", ArgsSig: "()", Returns: c.desired, Language: "sql", Body: "select 1"},
+		}}
+		safe := Plan(live, d, false)
+		if sql := Render(safe); sql != "" {
+			t.Errorf("%s to %s: without --unsafe nothing is emitted, got:\n%s", c.live, c.desired, sql)
+		}
+		if want := "return type changed from " + c.live + " to " + c.desired; len(safe.Warnings) != 1 || !strings.Contains(safe.Warnings[0].Message, want) {
+			t.Errorf("expected the warning %q, got %+v", want, safe.Warnings)
+		}
+		sql := Render(Plan(live, d, true))
+		drop, create := strings.Index(sql, `drop function "app"."f"();`), strings.Index(sql, `create function "app"."f"() returns `+c.desired)
+		if drop < 0 || create < drop {
+			t.Errorf("%s to %s: expected DROP FUNCTION then CREATE FUNCTION, got:\n%s", c.live, c.desired, sql)
+		}
+	}
+}
+
+func TestMapReturnTypes(t *testing.T) {
+	retype := typeRewriter("public.mood", "app.feeling")
+	for in, want := range map[string]string{
+		"mood":       "app.feeling",
+		"SETOF mood": "SETOF app.feeling",
+		"mood_log":   "mood_log",
+		"":           "",
+		"TABLE(mood mood, \"a, b\" mood[], n integer)": "TABLE(mood app.feeling, \"a, b\" app.feeling[], n integer)",
+	} {
+		if got := mapReturnTypes(in, retype); got != want {
+			t.Errorf("mapReturnTypes(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

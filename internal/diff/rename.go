@@ -204,6 +204,7 @@ func (r *renamer) moveRelation(old, new string) {
     moveKey(l.Partitions, old, new)
     moveKey(l.TableData, old, new)
     r.moveDependents(old, new)
+    r.retypeReturns(typeRewriter(old, new))
     for _, t := range l.Tables {
         if i := indexOf(t.Inherits, old); i >= 0 {
             t.Inherits = append([]string(nil), t.Inherits...)
@@ -311,6 +312,29 @@ func indexOf(list []string, s string) int {
     return -1
 }
 
+// typeRewriter returns a function that replaces type old, or an array of it,
+// by new in a type as format_type prints it, and leaves any other alone.
+func typeRewriter(old, new string) func(string) string {
+    whole := regexp.MustCompile(`^` + relationPattern(old) + `((?:\[\])*)$`)
+    return func(s string) string {
+        if sm := whole.FindStringSubmatch(s); sm != nil { return printedRelation(new) + sm[1] }
+        return s
+    }
+}
+
+// retypeReturns applies retype to the types in the live functions' return
+// types.
+func (r *renamer) retypeReturns(retype func(string) string) {
+    for norm, lf := range r.l.FunctionDefs {
+        if lf == nil { continue }
+        returns := mapReturnTypes(lf.Returns, retype)
+        if returns == lf.Returns { continue }
+        cp := *lf
+        cp.Returns = returns
+        r.l.FunctionDefs[norm] = &cp
+    }
+}
+
 func (r *renamer) moveType(old, new string) {
     l := r.l
     moveKey(l.Types, old, new)
@@ -322,11 +346,8 @@ func (r *renamer) moveType(old, new string) {
     moveKey(l.Grantors, "type:"+old, "type:"+new)
     moveKey(l.TypeComments, old, new)
     moveKey(l.Owners, "type:"+old, "type:"+new)
-    whole := regexp.MustCompile(`^` + relationPattern(old) + `((?:\[\])*)$`)
-    retype := func(s string) string {
-        if sm := whole.FindStringSubmatch(s); sm != nil { return printedRelation(new) + sm[1] }
-        return s
-    }
+    retype := typeRewriter(old, new)
+    r.retypeReturns(retype)
     for _, t := range r.allTables() {
         for _, lc := range t.Columns {
             if lc != nil { lc.Type = retype(lc.Type) }

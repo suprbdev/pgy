@@ -5321,7 +5321,7 @@ func recreateChangedFunctions(live *Live, desired *schema.Database, unsafe bool)
         returnChanged := returnsChanged(f.Returns, lf.Returns)
         if !returnChanged && !defaultsRemoved { continue }
         if !unsafe {
-            why := fmt.Sprintf("return type changed from %s to %s", lf.Returns, f.Returns)
+            why := fmt.Sprintf("return type changed from %s to %s", lf.Returns, strings.Join(strings.Fields(f.Returns), " "))
             if !returnChanged { why = "an argument default was removed, which CREATE OR REPLACE can't do" }
             warns = append(warns, Warning{Message: fmt.Sprintf("function %s%s: %s; that drops and recreates the function, which needs --unsafe", fname, f.ArgsSig, why)})
             continue
@@ -5547,30 +5547,6 @@ func routineIdentity(sig string, procedure bool) string {
         types = append(types, withoutArgTypmods(normalizeColumnType(strings.TrimPrefix(strings.ToLower(strings.Join(words, " ")), "public."))))
     }
     return name + "(" + strings.Join(types, ", ") + ")"
-}
-
-// returnsChanged reports whether a function's declared return type differs
-// from the live one. Only "[setof] type" forms are compared, ignoring schema
-// qualifiers and type modifiers (PostgreSQL keeps neither in a function's
-// result type); RETURNS TABLE and unknown live types never count as changed.
-func returnsChanged(desired, live string) bool {
-    a, ok := returnTypeKey(desired)
-    if !ok { return false }
-    b, ok := returnTypeKey(live)
-    return ok && a != b
-}
-
-var typmodRe = regexp.MustCompile(`\([^()]*\)`)
-
-func returnTypeKey(s string) (string, bool) {
-    s = strings.ToLower(strings.Join(strings.Fields(s), " "))
-    if s == "" || strings.HasPrefix(s, "table(") || strings.HasPrefix(s, "table ") { return "", false }
-    setof := ""
-    if rest, ok := strings.CutPrefix(s, "setof "); ok { setof, s = "setof ", rest }
-    s = typmodRe.ReplaceAllString(s, "")
-    s = strings.ReplaceAll(s, `"`, "")
-    if i := strings.LastIndexByte(s, '.'); i >= 0 { s = s[i+1:] }
-    return setof + normalizeColumnType(strings.TrimSpace(s)), true
 }
 
 // dollarTag returns a dollar-quote delimiter that does not occur in body:
