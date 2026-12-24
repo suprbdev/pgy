@@ -1,6 +1,7 @@
 package group
 
 import (
+    "reflect"
     "strings"
     "testing"
 
@@ -350,6 +351,145 @@ schema public:
             steps := planPruned(t, live, paths)
             if got := stepOf(t, steps, sourceDelete); got != "a" {
                 t.Fatalf("nothing dropped references source, so its row delete stays in a, got %q:\n%s", got, Render(steps))
+            }
+        })
+    }
+}
+
+const replacedNote = `
+schema public:
+  table note:
+    columns:
+      id: {type: integer, primaryKey: true}
+    dependsOn: [table item]
+`
+
+const replacedOpens = `
+schema public:
+  function opens(p_id integer):
+    returns: boolean
+    language: sql
+    immutable: true
+    dependsOn: [table note]
+    body: select p_id > 0;
+  table owner:
+    columns:
+      id: {type: integer, primaryKey: true}
+    dependsOn: [table note]
+`
+
+const replacedLater = `
+schema public:
+  function first():
+    returns: integer
+    language: sql
+    dependsOn: [function opens]
+    body: select 1;
+`
+
+const replacedLatest = `
+schema public:
+  function second():
+    returns: integer
+    language: sql
+    dependsOn: [function first]
+    body: select 2;
+`
+
+func planReplaced(t *testing.T, live *diff.Live, item string, opts diff.Options) []Step {
+    t.Helper()
+    _, p := writeSchemas(t, map[string]string{"item.yaml": item, "note.yaml": replacedNote, "opens.yaml": replacedOpens, "later.yaml": replacedLater, "latest.yaml": replacedLatest})
+    paths := p("item.yaml", "note.yaml", "opens.yaml", "later.yaml", "latest.yaml")
+    groups, err := Split(paths, ModeFile)
+    if err != nil { t.Fatal(err) }
+    steps, err := Plan(live, paths, groups, opts)
+    if err != nil { t.Fatal(err) }
+    if got := stepNames(steps); !reflect.DeepEqual(got, []string{"opens", "later", "latest"}) && !reflect.DeepEqual(got, []string{"item", "opens", "later", "latest"}) {
+        t.Fatalf("got steps %v:\n%s", got, Render(steps))
+    }
+    assertEmittedOnce(t, steps)
+    return steps
+}
+
+func replacedLive(table string) *diff.Live {
+    item := pkTable(map[string]*diff.LiveColumn{"id": {Type: "integer"}}, "item_pkey")
+    item.RLSEnabled = true
+    item.Policies = map[string]*diff.LivePolicy{"read": {Cmd: "select", Using: "true"}}
+    return &diff.Live{Tables: map[string]*diff.LiveTable{
+        table:         item,
+        "public.note": pkTable(map[string]*diff.LiveColumn{"id": {Type: "integer"}}, "note_pkey"),
+    }}
+}
+
+func TestSplitReplacesPolicyOnceInTheGroupOfItsFunction(t *testing.T) {
+    item := `
+schema public:
+  table item:
+    columns:
+      id: {type: integer, primaryKey: true}
+    rowLevelSecurity: true
+    policies:
+      read: {for: select, using: "public.opens(id)"}
+`
+    for _, opts := range []diff.Options{{}, {Unsafe: true}, {Unsafe: true, Prune: true}} {
+        steps := planReplaced(t, replacedLive("public.item"), item, opts)
+        drop, create := `drop policy "read" on "public"."item";`, `create policy "read" on "public"."item" for select using (public.opens(id));`
+        if d, c := stepOf(t, steps, drop), stepOf(t, steps, create); d != "opens" || c != "opens" {
+            t.Fatalf("%+v: the policy is replaced in opens, got the drop in %q and the create in %q:\n%s", opts, d, c, Render(steps))
+        }
+    }
+
+    renamed := strings.Replace(item, "table item:", "table item:\n    renamedFrom: thing", 1)
+    steps := planReplaced(t, replacedLive("public.thing"), renamed, diff.Options{Unsafe: true})
+    if d := stepOf(t, steps, `drop policy "read" on "public"."item";`); d != "opens" {
+        t.Fatalf("the policy of a renamed table is replaced in opens, got the drop in %q:\n%s", d, Render(steps))
+    }
+}
+
+func TestSplitPruneReplacesTablePartsOnceInTheGroupTheyWaitFor(t *testing.T) {
+    item := `
+schema public:
+  function noop():
+    returns: trigger
+    language: plpgsql
+    body: "begin return new; end"
+  table item:
+    columns:
+      id: {type: integer, primaryKey: true}
+`
+    for name, tc := range map[string]struct{ yaml, drop string; live func(*diff.LiveTable) }{
+        "trigger": {
+            `    triggers: {part: {timing: before, events: [update], level: row, when: "public.opens(new.id)", procedure: public.noop()}}`,
+            `drop trigger "part" on "public"."item";`,
+            func(lt *diff.LiveTable) { lt.Triggers = map[string]string{"part": "CREATE TRIGGER part BEFORE UPDATE ON public.item FOR EACH ROW EXECUTE FUNCTION noop()"} },
+        },
+        "check": {
+            `    constraints: {part: {type: check, expression: "public.opens(id)"}}`,
+            `alter table "public"."item" drop constraint "part";`,
+            func(lt *diff.LiveTable) { lt.Constraints["part"], lt.ConstraintDefs["part"] = true, "CHECK ((id > 0))" },
+        },
+        "foreign key": {
+            `    foreignKeys: {part: {columns: [id], references: {table: owner, columns: [id]}}}`,
+            `alter table "public"."item" drop constraint "part";`,
+            func(lt *diff.LiveTable) { lt.Constraints["part"], lt.ConstraintDefs["part"] = true, "FOREIGN KEY (id) REFERENCES note(id)" },
+        },
+        "index": {
+            `    indexes: {part: {columns: ["(public.opens(id))"]}}`,
+            `drop index "public"."part";`,
+            func(lt *diff.LiveTable) {
+                lt.Indexes = map[string]bool{"part": true}
+                lt.IndexDefs = map[string]*diff.LiveIndex{"part": {Method: "btree", Keys: []string{"id"}}}
+            },
+        },
+    } {
+        t.Run(name, func(t *testing.T) {
+            live := replacedLive("public.item")
+            lt := live.Tables["public.item"]
+            tc.live(lt)
+            lt.Columns["legacy"] = &diff.LiveColumn{Type: "text", Nullable: true}
+            steps := planReplaced(t, live, item+tc.yaml+"\n", diff.Options{Unsafe: true, Prune: true})
+            for _, stmt := range []string{tc.drop, `alter table "public"."item" drop column "legacy";`} {
+                if got := stepOf(t, steps, stmt); got != "opens" { t.Errorf("%s belongs to opens, got %q:\n%s", stmt, got, Render(steps)) }
             }
         })
     }

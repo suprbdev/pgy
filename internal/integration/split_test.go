@@ -420,3 +420,121 @@ func TestIntegrationPruneDataRowsAfterReferencingDrops(t *testing.T) {
 		})
 	}
 }
+
+func TestIntegrationSplitReplacesPartsUsingLaterFunctionOnce(t *testing.T) {
+	admin := connect(t)
+	ctx := context.Background()
+	pool := freshDatabase(t, admin, "pgytest_split_replace")
+	if _, err := pool.Exec(ctx, `
+		create table item (id uuid primary key, legacy integer, constraint chk check (legacy > 0));
+		create table note (id uuid primary key, item_id uuid, constraint item_id_fk foreign key (item_id) references item (id));
+		create function noop() returns trigger language plpgsql as 'begin return new; end';
+		create index idx on item ((legacy + 1));
+		create trigger trg before update on item for each row when (new.id is not null) execute function noop();
+		alter table item enable row level security;
+		create policy read on item for select using (legacy > 0);`); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	paths := []string{}
+	for _, f := range [][2]string{
+		{"item", `
+schema public:
+  function noop():
+    returns: trigger
+    language: plpgsql
+    body: "begin return new; end"
+  table item:
+    columns:
+      id: {type: uuid, primaryKey: true}
+    rowLevelSecurity: true
+    policies:
+      read: {for: select, using: "public.opens(id)"}
+    constraints:
+      chk: {type: check, expression: "public.opens(id)"}
+    indexes:
+      idx: {columns: ["(public.opens(id))"]}
+    triggers:
+      trg: {timing: before, events: [update], level: row, when: "public.opens(new.id)", procedure: public.noop()}
+`},
+		{"note", `
+schema public:
+  table note:
+    columns:
+      id: {type: uuid, primaryKey: true}
+      item_id: {type: uuid, nullable: true}
+    foreignKeys:
+      item_id_fk: {columns: [item_id], references: {table: item, columns: [id]}}
+`},
+		{"opens", `
+schema public:
+  function opens(p_id uuid):
+    returns: boolean
+    language: sql
+    immutable: true
+    dependsOn: [table note]
+    body: select p_id is not null;
+`},
+		{"later", `
+schema public:
+  function first():
+    returns: integer
+    language: sql
+    stable: true
+    body: select count(*)::integer from public.note where public.opens(id);
+`},
+		{"latest", `
+schema public:
+  function second():
+    returns: integer
+    language: sql
+    stable: true
+    body: select public.first();
+`},
+	} {
+		p := filepath.Join(dir, f[0]+".yaml")
+		if err := os.WriteFile(p, []byte(f[1]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+	opts := diff.Options{Unsafe: true, Prune: true}
+	live, err := diff.Introspect(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, err := group.Split(paths, group.ModeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps, err := group.Plan(live, paths, groups, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := group.Render(steps)
+	for _, stmt := range []string{`drop policy "read"`, `create policy "read"`, `create trigger "trg"`, `add constraint "chk"`, `"idx" on`, `drop column "legacy"`} {
+		if n := strings.Count(sql, stmt); n != 1 {
+			t.Errorf("%s: want it once, got %d", stmt, n)
+		}
+	}
+	for _, s := range steps {
+		if err := db.ApplyInTx(ctx, pool, diff.Render(s.Plan)); err != nil {
+			t.Fatalf("step %s: %v\n%s", s.Name, err, sql)
+		}
+		for _, stmt := range s.Plan.Concurrent {
+			if _, err := pool.Exec(ctx, stmt); err != nil {
+				t.Fatalf("step %s: %v\n%s", s.Name, err, sql)
+			}
+		}
+	}
+	full, err := schema.LoadAndMerge(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live, err = diff.Introspect(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if rest := diff.Render(diff.PlanWith(live, full, opts)); rest != "" {
+		t.Errorf("the split migrations must converge, left:\n%s\nplan:\n%s", rest, sql)
+	}
+}

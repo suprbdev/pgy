@@ -285,9 +285,10 @@ func isIdentChar(c byte) bool {
 }
 
 type availability struct {
-    ix   *index
-    cur  *schema.Database
-    live *diff.Live
+    ix      *index
+    cur     *schema.Database
+    live    *diff.Live
+    renamed *diff.Live // live once the renames of the whole schema have run
 }
 
 func (a *availability) pending(r ref) bool {
@@ -321,7 +322,12 @@ func (a *availability) blocked(text, table string, kinds []string) bool {
     return false
 }
 
-func (a *availability) deferUnready() {
+// deferUnready removes from the tables of a.cur what refers to something a
+// later group creates. It returns the tables that lose a policy, trigger,
+// constraint, foreign key or index the live table has, which the later group
+// replaces.
+func (a *availability) deferUnready() map[string]bool {
+    waiting := map[string]bool{}
     for fq, t := range a.cur.Tables {
         if t == nil { continue }
         for cn, c := range t.Columns {
@@ -332,18 +338,27 @@ func (a *availability) deferUnready() {
             }
         }
         if a.pendingColumns(fq, t.PrimaryKey) { t.PrimaryKey = nil }
+        lt := a.liveTable(fq)
         t.Indexes = keep(t.Indexes, func(ix *schema.Index) bool {
-            return ix == nil || !a.blocked(strings.Join(ix.Columns, " ")+" "+ix.Where, fq, exprKinds)
+            if ix == nil || !a.blocked(strings.Join(ix.Columns, " ")+" "+ix.Where, fq, exprKinds) { return true }
+            if lt.Indexes[diff.LiveIndexName(fq, ix, lt.Indexes)] { waiting[fq] = true }
+            return false
         })
         t.Constraints = keep(t.Constraints, func(ct *schema.Constraint) bool {
-            return ct == nil || !a.blocked(ct.Expression+" "+strings.Join(ct.Columns, " "), fq, exprKinds)
+            if ct == nil || !a.blocked(ct.Expression+" "+strings.Join(ct.Columns, " "), fq, exprKinds) { return true }
+            if lt.Constraints[diff.LiveName(ct.Name)] { waiting[fq] = true }
+            return false
         })
         t.Triggers = keep(t.Triggers, func(tr *schema.Trigger) bool {
-            return tr == nil || !a.blocked(tr.Procedure+" "+tr.When+" "+strings.Join(tr.Events, " "), fq, callKinds)
+            if tr == nil || !a.blocked(tr.Procedure+" "+tr.When+" "+strings.Join(tr.Events, " "), fq, callKinds) { return true }
+            if _, ok := lt.Triggers[diff.LiveName(tr.Name)]; ok { waiting[fq] = true }
+            return false
         })
         policies := len(t.Policies)
         t.Policies = keep(t.Policies, func(p *schema.Policy) bool {
-            return p == nil || !a.blocked(p.Using+" "+p.WithCheck, fq, policyKinds)
+            if p == nil || !a.blocked(p.Using+" "+p.WithCheck, fq, policyKinds) { return true }
+            if lt.Policies[diff.LiveName(p.Name)] != nil { waiting[fq] = true }
+            return false
         })
         if len(t.Policies) < policies && t.RowLevelSecurity != nil && *t.RowLevelSecurity {
             t.RowLevelSecurity = nil
@@ -352,15 +367,28 @@ func (a *availability) deferUnready() {
 
     for fq, t := range a.cur.Tables {
         if t == nil { continue }
+        lt := a.liveTable(fq)
         t.ForeignKeys = keep(t.ForeignKeys, func(fk *schema.ForeignKey) bool {
             if fk == nil { return true }
             refTable := qualifyPublic(fk.RefTable)
-            return !a.pendingColumns(fq, fk.Columns) &&
+            if !a.pendingColumns(fq, fk.Columns) &&
                 !a.pending(ref{kindTable, refTable}) &&
                 !a.pendingColumns(refTable, fk.RefColumns) &&
-                !a.keyPending(refTable, fk.RefColumns)
+                !a.keyPending(refTable, fk.RefColumns) {
+                return true
+            }
+            if lt.Constraints[diff.LiveName(fk.Name)] { waiting[fq] = true }
+            return false
         })
     }
+    return waiting
+}
+
+func (a *availability) liveTable(fq string) *diff.LiveTable {
+    if a.renamed != nil {
+        if lt := a.renamed.Tables[fq]; lt != nil { return lt }
+    }
+    return &diff.LiveTable{}
 }
 
 func (a *availability) keyPending(table string, cols []string) bool {

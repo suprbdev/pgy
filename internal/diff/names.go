@@ -17,6 +17,10 @@ func truncateIdent(s string) string {
     return clipBytes(s, maxIdentifierLength)
 }
 
+// LiveName returns the name PostgreSQL stores for an object declared as
+// name.
+func LiveName(name string) string { return truncateIdent(name) }
+
 func clipBytes(s string, n int) string {
     if len(s) <= n { return s }
     for n > 0 && !utf8.RuneStart(s[n]) { n-- }
