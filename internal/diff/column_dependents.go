@@ -53,12 +53,15 @@ func typeChangingColumns(live *Live, desired *schema.Database, unsafe bool) map[
 // changes, and readd lists it by table for the plan to add again after
 // them, from the YAML; post restores what it had and the YAML leaves
 // unmanaged (see restoreColumn). One that regenerationBlocker keeps gets a
-// warning instead.
-func recreateColumnDependents(live *Live, desired *schema.Database, opts Options) (out *Live, early []string, pre map[string][]string, post []string, readd map[string][]string, warns []Warning) {
+// warning instead. The columns in recreatedRoutines, by table and column with
+// the routine they use, are treated the same: they have to go before the
+// plan drops that routine and creates it again (see
+// recreateRoutineDependents).
+func recreateColumnDependents(live *Live, desired *schema.Database, opts Options, recreatedRoutines map[string]map[string]string) (out *Live, early []string, pre map[string][]string, post []string, readd map[string][]string, warns []Warning) {
     out = live
     if live == nil || desired == nil { return out, nil, nil, nil, nil, nil }
     changing := typeChangingColumns(live, desired, opts.Unsafe)
-    regenerate, plain, warns := generatedInTheWay(live, desired, changing, opts)
+    regenerate, plain, warns := generatedInTheWay(live, desired, changing, opts, recreatedRoutines)
     if len(changing) == 0 && len(regenerate) == 0 { return out, nil, nil, nil, nil, warns }
 
     byRelation := map[string][]ColumnDependent{}
@@ -79,9 +82,13 @@ func recreateColumnDependents(live *Live, desired *schema.Database, opts Options
                 if why.expression != "" {
                     warns = append(warns, Warning{Table: fq, Message: fmt.Sprintf("generated column %s.%s changed, but %s, and pgy can't drop the column and add it again, because %s; do that in a hand-written migration", fq, g, why.expression, reason)})
                 }
+                if why.routine != "" {
+                    warns = append(warns, Warning{Table: fq, Kind: "dependents", Message: fmt.Sprintf("replacing %s drops it and creates it again: generated column %s.%s uses it, and PostgreSQL rejects the drop while it does; pgy can't drop the column and add it again, because %s, so do that in a hand-written migration", why.routine, fq, g, reason)})
+                }
                 continue
             }
             because := why.expression
+            if because == "" && why.routine != "" { because = "it uses " + why.routine + ", which is dropped and created again" }
             if len(why.retyped) > 0 {
                 cols := make([]string, len(why.retyped))
                 for i, cn := range why.retyped { cols[i] = fq + "." + cn }
@@ -288,13 +295,14 @@ func declarationsOf(fq string, dt *schema.Table, lt *LiveTable) tableDeclaration
 // generatedInTheWay returns the generated columns that stand in the way of
 // the plan under --unsafe: those that use a column whose type changes
 // (changing), and those that change where ALTER COLUMN can't change them
-// (see generatedChangeBlocked). A stored one that the YAML drops or declares as
-// a plain column goes in plain, to lose its expression first. One the YAML
+// (see generatedChangeBlocked) or use a routine in recreatedRoutines. A
+// stored one that the YAML drops or declares as a plain column goes in
+// plain, to lose its expression first. One the YAML
 // still declares generated goes in regenerate, by table and column, with
 // why: it is to be dropped and added again, if regenerationBlocker allows
 // it. A virtual one the YAML gives up, which has no expression to drop, gets
 // a warning.
-func generatedInTheWay(live *Live, desired *schema.Database, changing map[string][]string, opts Options) (regenerate map[string]map[string]*regeneration, plain map[string][]string, warns []Warning) {
+func generatedInTheWay(live *Live, desired *schema.Database, changing map[string][]string, opts Options, recreatedRoutines map[string]map[string]string) (regenerate map[string]map[string]*regeneration, plain map[string][]string, warns []Warning) {
     regenerate, plain = map[string]map[string]*regeneration{}, map[string][]string{}
     add := func(fq, g string) *regeneration {
         if regenerate[fq] == nil { regenerate[fq] = map[string]*regeneration{} }
@@ -320,6 +328,9 @@ func generatedInTheWay(live *Live, desired *schema.Database, changing map[string
         }
     }
     if !opts.Unsafe { return regenerate, plain, warns }
+    for fq, columns := range recreatedRoutines {
+        for g, routine := range columns { add(fq, g).routine = routine }
+    }
     for _, fq := range sortedKeys(desired.Tables) {
         dt, lt := desired.Tables[fq], live.Tables[fq]
         if dt == nil || lt == nil || dt.PartitionOf != "" { continue }
@@ -382,10 +393,12 @@ func hasCheckConstraintBelow(live *Live, fq string, seen map[string]bool) bool {
 
 // regeneration says why a generated column has to be dropped and added
 // again: it uses the retyped columns of its table, or it changed where
-// ALTER COLUMN can't change it, for the reason expression gives.
+// ALTER COLUMN can't change it, for the reason expression gives, or it uses
+// routine, which the plan drops and creates again.
 type regeneration struct {
     retyped    []string
     expression string
+    routine    string
 }
 
 // regenerationBlocker returns why generated column g of table fq can't be

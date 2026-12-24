@@ -546,6 +546,7 @@ func forgetDrops(live *Live, drops []string) {
     for _, le := range live.ExtensionDefs {
         if le != nil { le.Dependents = gone(le.Dependents) }
     }
+    for v, users := range live.ViewUsers { live.ViewUsers[v] = gone(users) }
     if len(live.ColumnDependents) == 0 { return }
     deps := map[string][]ColumnDependent{}
     for col, list := range live.ColumnDependents {
@@ -1010,6 +1011,7 @@ func cloneLive(l *Live) *Live {
         scope:              l.scope,
         ViewProbes:         cloneMap(l.ViewProbes, nil),
         ViewDependents:     cloneMap(l.ViewDependents, nil),
+        ViewUsers:          cloneMap(l.ViewUsers, nil),
         ExprProbes:         l.ExprProbes,
         TypeProbes:         l.TypeProbes,
         RoleMembers:        cloneMap(l.RoleMembers, cloneSet),

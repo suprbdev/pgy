@@ -914,6 +914,29 @@ func dependentViews(live *Live, byRelation map[string][]ColumnDependent, rel str
 	return out
 }
 
+// routineUserKeys returns the object keys of what uses the routine of live
+// with normalized signature norm, the table or view for a part of one.
+func routineUserKeys(live *Live, norm string) []string {
+	var deps []ExtensionDependent
+	if lf := live.FunctionDefs[norm]; lf != nil {
+		deps = lf.Dependents
+	} else if lp := live.ProcedureDefs[norm]; lp != nil {
+		deps = lp.Dependents
+	}
+	out := []string{}
+	for _, d := range deps {
+		switch {
+		case d.relation != "":
+			out = append(out, "rel:"+d.relation)
+		case d.kind == "function" || d.kind == "procedure" || d.kind == "aggregate":
+			out = append(out, "proc:"+normalizeFunctionSignature(d.object+"("+d.args+")"))
+		case d.kind == "type" || d.kind == "domain constraint":
+			out = append(out, "type:"+d.object)
+		}
+	}
+	return out
+}
+
 // leaveOutNotOwned removes from plan the statements PostgreSQL would reject
 // because the connecting role lacks the privileges of the owner of an
 // object they act on (see Live.OwnerRoles): ALTER, COMMENT ON, CREATE OR
@@ -923,9 +946,9 @@ func dependentViews(live *Live, byRelation map[string][]ColumnDependent, rel str
 // a table it has no TRIGGER privilege on. What the plan does for such an
 // object goes as a whole, and so does what it does for an object it would
 // have to drop and create again with it: the dependents of a column whose
-// type changes, of a view it drops or of an extension update, and a new
-// object that a left-out statement creates. One warning of kind not_owner
-// names each such object and its owner, an owner the config's
+// type changes, of a view it drops, of a routine it drops to create it again
+// or of an extension update, and a new object that a left-out statement
+// creates. One warning of kind not_owner names each such object and its owner, an owner the config's
 // external.roles lists included: everything left out here is something the
 // YAML asks for, since --prune leaves out what external roles own before.
 // base is the snapshot the plan was made from,
@@ -1010,6 +1033,16 @@ func leaveOutNotOwned(plan *PlanDiff, desired *schema.Database, base, renamed *L
 			for _, k := range d.keys {
 				for _, v := range dependentViews(base, byRelation, strings.TrimPrefix(k, "rel:")) {
 					link(k, v)
+				}
+			}
+		}
+		if d := p.info.drop; d != nil && p.sec == &plan.Creates {
+			for _, k := range d.keys {
+				if strings.HasPrefix(k, "proc:") {
+					k = ix.resolve(k)
+					for _, member := range routineUserKeys(renamed, strings.TrimPrefix(k, "proc:")) {
+						link(k, member)
+					}
 				}
 			}
 		}

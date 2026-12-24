@@ -47,6 +47,10 @@ type Live struct{
     // materialized views selecting from it, whether they name its columns
     // or use it as a whole (count(*))
     ViewDependents map[string][]string
+    // ViewUsers: view or materialized view -> the objects with a dependency
+    // on it or on its row type. nil until IntrospectExtensions loads it for
+    // a plan that drops a routine and creates it again.
+    ViewUsers map[string][]ExtensionDependent
     // ExprProbes holds what PostgreSQL made of the declared definitions that
     // don't match the live ones as text, or match only by dropping a cast or
     // a schema from one side (see ProbeExpressions); nil when none was
@@ -483,7 +487,8 @@ type LiveFunction struct{
     // Dependents lists the objects outside the routine that use it, which
     // DROP FUNCTION without CASCADE refuses to leave behind. It is nil
     // until IntrospectExtensions loads it for a routine that pruning may
-    // drop.
+    // drop, or for every routine when the plan drops one and creates it
+    // again.
     Dependents []ExtensionDependent
 }
 type LiveProcedure struct{
@@ -3119,7 +3124,8 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     recreateWarnings = append(recreateWarnings, argWarnings...)
     live, updatePost, updateWarnings := recreateUpdateDependents(extensions, live, desired, opts)
     recreateWarnings = append(recreateWarnings, updateWarnings...)
-    live, typeChangeEarly, typeChangePre, typeChangePost, readdedColumns, dependentWarnings := recreateColumnDependents(live, desired, opts)
+    live, routineUsers, _ := recreateRoutineDependents(live, desired, opts, recreated)
+    live, typeChangeEarly, typeChangePre, typeChangePost, readdedColumns, dependentWarnings := recreateColumnDependents(live, desired, opts, routineUsers.generated)
     recreateWarnings = append(recreateWarnings, dependentWarnings...)
     recreateWarnings = append(recreateWarnings, attributeOnlyWarnings...)
     recreateWarnings = append(recreateWarnings, settingWarnings...)
@@ -3295,6 +3301,9 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     // Attribute-only ALTER FUNCTION / PROCEDURE statements go into Creates
     // here, not Alters: an index or generated column created below may need
     // the function to be immutable already.
+    routineDropAt := len(plan.Creates)
+    plan.Creates = append(plan.Creates, routineUsers.statements(typeChangePre)...)
+    plan.Alters = append(plan.Alters, routineUsers.restores...)
     routineAlterAt := len(plan.Creates)
     routineCreates := map[string]bool{}
     routineAlters := []string{}
@@ -3402,7 +3411,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
             verb := "create function"
             if found { verb = "create or replace function" }
             if isRecreated {
-                plan.Creates = append(plan.Creates, r.drop)
+                if !r.dropped { plan.Creates = append(plan.Creates, r.drop) }
                 routinePost = append(routinePost, r.restore(live, desired, opts.PublicGrants, "function", fname, f.ArgsSig, f.Grants, f.RevokePublic, f.Comment, f.Owner)...)
             }
             stmt := fmt.Sprintf("%s %s returns %s language %s%s %s;", verb, pqIdent(fname)+f.ArgsSig, f.Returns, routineLanguageSQL(f.Language, f.Transform, liveTransforms[normalizedDesired]), attrsStr+setClauses, routineBodySQL(f.Language, body))
@@ -3442,7 +3451,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
             verb := "create procedure"
             if found { verb = "create or replace procedure" }
             if isRecreated {
-                plan.Creates = append(plan.Creates, r.drop)
+                if !r.dropped { plan.Creates = append(plan.Creates, r.drop) }
                 routinePost = append(routinePost, r.restore(live, desired, opts.PublicGrants, "procedure", prname, pr.ArgsSig, pr.Grants, pr.RevokePublic, pr.Comment, pr.Owner)...)
             }
             stmt := fmt.Sprintf("%s %s language %s%s %s;", verb, pqIdent(prname)+pr.ArgsSig, routineLanguageSQL(pr.Language, pr.Transform, liveTransforms[norm]), attrsStr+setClauses, routineBodySQL(pr.Language, pr.Body))
@@ -3685,7 +3694,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
                 // of columns present in both
                 pkCols := map[string]bool{}
                 for _, pc := range dt.PrimaryKey { pkCols[constraintColumnName(pc)] = true }
-                plan.Creates = append(plan.Creates, typeChangePre[fq]...)
+                if routineUsers.generated[fq] == nil { plan.Creates = append(plan.Creates, typeChangePre[fq]...) }
                 if attachesPartition(dt, lt) {
                     plan.Creates = append(plan.Creates, exceptBeforeAttach(plan, live, desired, fq)...)
                     plan.Creates = append(plan.Creates, fmt.Sprintf("alter table %s attach partition %s %s;", pqIdent(dt.PartitionOf), pqIdent(fq), renderPartitionBound(dt.Partition)))
@@ -3755,7 +3764,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
                     stmts := alterColumnStmts(fq, cn, c, lc, pkCols, unsafe, live.ServerVersion, generatedChangeBlocked(live, fq, c, lc), func(msg string) {
                         plan.Warnings = append(plan.Warnings, Warning{Table: fq, Message: msg})
                     })
-                    if len(typeChangePre[fq]) > 0 {
+                    if len(typeChangePre[fq]) > 0 || routineUsers.loosened[fq] {
                         plan.Creates = append(plan.Creates, stmts...)
                     } else {
                         plan.Alters = append(plan.Alters, stmts...)
@@ -3819,6 +3828,8 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     plan.Warnings = append(plan.Warnings, grantWarnings...)
     plan.Alters = append(plan.Alters, planComments(live, desired, unsafe, plan.replaced)...)
     plan.Alters = append(plan.Alters, routinePost...)
+    plan.Alters = append(plan.Alters, routineUsers.post...)
+    plan.Concurrent = append(plan.Concurrent, routineUsers.postConcurrent...)
     plan.Alters = append(plan.Alters, viewPost...)
     plan.Alters = append(plan.Alters, updatePost...)
     plan.Alters = append(plan.Alters, typeChangePost...)
@@ -3845,6 +3856,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
         plan.Warnings = append(plan.Warnings, wrapperWarnings...)
         planExtensionDrops(plan, live, desired, opts)
     }
+    routineUsers.settle(plan, routineDropAt, typeChangePre)
     plan.Creates = append(append(viewDrops, partitionDetaches...), plan.Creates...)
     leaveOutNotOwned(plan, desired, base, renamed)
     leaveOutUnadministrable(plan, desired, base)
@@ -5339,13 +5351,7 @@ func recreateChangedFunctions(live *Live, desired *schema.Database, unsafe bool)
         }
         if recreated == nil { recreated, out = map[string]recreatedRoutine{}, cloneLive(live) }
         recreated[norm] = newRecreatedRoutine(live, norm, fmt.Sprintf("drop function %s;", pqIdent(fname)+grantFuncArgs(f.ArgsSig)))
-        delete(out.Functions, lf.Signature)
-        delete(out.FunctionDefs, norm)
-        delete(out.FunctionComments, norm)
-        delete(out.FunctionGrants, norm)
-        delete(out.Grantors, "proc:"+norm)
-        delete(out.FunctionPublicExec, norm)
-        delete(out.Owners, "proc:"+norm)
+        forgetRoutine(out, norm)
     }
     for _, k := range sortedKeys(desired.Procedures) {
         p := desired.Procedures[k]
@@ -5364,15 +5370,24 @@ func recreateChangedFunctions(live *Live, desired *schema.Database, unsafe bool)
         if recreated == nil { recreated = map[string]recreatedRoutine{} }
         if out == live { out = cloneLive(live) }
         recreated[norm] = newRecreatedRoutine(live, norm, fmt.Sprintf("drop procedure %s;", pqIdent(pname)+grantFuncArgs(p.ArgsSig)))
-        delete(out.Procedures, norm)
-        delete(out.ProcedureDefs, norm)
-        delete(out.FunctionComments, norm)
-        delete(out.FunctionGrants, norm)
-        delete(out.Grantors, "proc:"+norm)
-        delete(out.FunctionPublicExec, norm)
-        delete(out.Owners, "proc:"+norm)
+        forgetRoutine(out, norm)
     }
     return out, recreated, warns
+}
+
+// forgetRoutine removes the function, procedure or aggregate with normalized
+// signature norm from live, as DROP does, with its comment, grants, owner and
+// PUBLIC's EXECUTE.
+func forgetRoutine(live *Live, norm string) {
+    if lf := live.FunctionDefs[norm]; lf != nil { delete(live.Functions, lf.Signature) }
+    delete(live.FunctionDefs, norm)
+    delete(live.Procedures, norm)
+    delete(live.ProcedureDefs, norm)
+    delete(live.FunctionComments, norm)
+    delete(live.FunctionGrants, norm)
+    delete(live.Grantors, "proc:"+norm)
+    delete(live.FunctionPublicExec, norm)
+    delete(live.Owners, "proc:"+norm)
 }
 
 // argDefaultsDiff compares the argument defaults in a YAML signature with
@@ -5471,15 +5486,7 @@ func recreateRenamedArguments(live *Live, desired *schema.Database, unsafe bool)
         dropped[lnorm] = true
         if recreated == nil { recreated, out = map[string]recreatedRoutine{}, cloneLive(live) }
         recreated[norm] = newRecreatedRoutine(live, lnorm, fmt.Sprintf("drop %s %s;", kind, pqIdent(name)+grantFuncArgs(liveArgs)))
-        if lf := out.FunctionDefs[lnorm]; lf != nil { delete(out.Functions, lf.Signature) }
-        delete(out.FunctionDefs, lnorm)
-        delete(out.Procedures, lnorm)
-        delete(out.ProcedureDefs, lnorm)
-        delete(out.FunctionComments, lnorm)
-        delete(out.FunctionGrants, lnorm)
-        delete(out.Grantors, "proc:"+lnorm)
-        delete(out.FunctionPublicExec, lnorm)
-        delete(out.Owners, "proc:"+lnorm)
+        forgetRoutine(out, lnorm)
     }
     return out, recreated, blocked, warns
 }

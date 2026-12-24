@@ -99,7 +99,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     }
     full := merge(func(string) bool { return true })
     ix := newIndex(full)
-    ordered := order(groups, files, ix)
+    ordered := order(groups, files, ix, diff.Recreations(live, full, opts))
     declaredBy := lastDeclaring(ordered, files)
     referencedBy := diff.ReferencedByDrops(live, full)
     renamed := diff.AfterRenames(live, full)
@@ -230,7 +230,14 @@ func lastDeclaring(groups []Group, files map[string]*schema.Database) map[string
     return out
 }
 
-func order(groups []Group, files map[string]*schema.Database, ix *index) []Group {
+// order returns groups in the order of their dependencies, those that depend
+// on each other joined into one. So are the groups with a declaration of the
+// same recreation: what uses a function is dropped before the function and
+// created again after it, in one step. That step also has to come after
+// everything else its tables and views refer to, since a later group would
+// otherwise replace a part that is already gone, and be the last one when it
+// needs a drop that only the last step makes.
+func order(groups []Group, files map[string]*schema.Database, ix *index, recreations []diff.Recreation) []Group {
     n := len(groups)
     hard := make([]map[int]bool, n)
     soft := make([]map[int]bool, n)
@@ -239,6 +246,7 @@ func order(groups []Group, files map[string]*schema.Database, ix *index) []Group
         soft[i] = map[int]bool{}
     }
     home := homes(groups, files)
+    recreates := recreatingGroups(groups, files, recreations, hard)
     for gi, g := range groups {
         own := map[ref]bool{}
         for _, f := range g.Files {
@@ -254,7 +262,9 @@ func order(groups []Group, files map[string]*schema.Database, ix *index) []Group
             for fq, t := range d.Tables {
                 if h, ok := home[ref{kindTable, fq}]; ok && h != gi && t != nil { hard[gi][h] = true }
             }
-            collectEdges(d, ix, func(r []ref) { link(hard, r) }, func(r []ref) { link(soft, r) })
+            collectEdges(d, ix, func(r []ref) { link(hard, r) }, func(r []ref) {
+                if recreates[gi] { link(hard, r) } else { link(soft, r) }
+            })
         }
     }
 
@@ -300,6 +310,34 @@ func order(groups []Group, files map[string]*schema.Database, ix *index) []Group
         if pick < 0 { pick = fallback }
         done[pick] = true
         out = append(out, mergeGroups(groups, comps[pick]))
+    }
+    return out
+}
+
+// recreatingGroups makes the groups that declare objects of the same
+// recreation depend on each other in edges, and returns those groups.
+func recreatingGroups(groups []Group, files map[string]*schema.Database, recreations []diff.Recreation, edges []map[int]bool) map[int]bool {
+    out := map[int]bool{}
+    for _, rc := range recreations {
+        if len(rc.Objects) < 2 && !rc.Pruned { continue }
+        var members []int
+        for gi, g := range groups {
+            if slices.ContainsFunc(g.Files, func(f string) bool {
+                return slices.ContainsFunc(rc.Objects, func(o diff.DeclaredObject) bool { return isDeclared(files[f], ref{o.Kind, o.Key}) })
+            }) {
+                members = append(members, gi)
+            }
+        }
+        for _, gi := range members {
+            out[gi] = true
+            for _, h := range members {
+                if h != gi { edges[gi][h] = true }
+            }
+            if !rc.Pruned { continue }
+            for h := range groups {
+                if h != gi { edges[gi][h] = true }
+            }
+        }
     }
     return out
 }

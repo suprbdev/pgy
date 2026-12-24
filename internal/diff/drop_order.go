@@ -71,11 +71,20 @@ func dropTargets(live *Live, desired *schema.Database, opts Options) []dropTarge
 }
 
 // queryDropDependents adds to batch the query that fills DropDependents for
-// targets, like queryRoutineDependents does for routines: the objects with a
-// normal dependency on one of them, on its row, array or multirange type, or
-// on a sequence one of its columns owns. The constructor functions of range
-// types are left out, since they go with their type.
+// targets.
 func queryDropDependents(batch *queryBatch, live *Live, targets []dropTarget) {
+	queryTargetDependents(batch, targets, func(t dropTarget, d ExtensionDependent) {
+		live.DropDependents[t.stmt] = append(live.DropDependents[t.stmt], d)
+	})
+}
+
+// queryTargetDependents adds to batch the query that passes add the
+// dependents of each of targets, like queryRoutineDependents does for
+// routines: the objects with a normal dependency on one of them, on its row,
+// array or multirange type, or on a sequence one of its columns owns. The
+// constructor functions of range types are left out, since they go with their
+// type.
+func queryTargetDependents(batch *queryBatch, targets []dropTarget, add func(t dropTarget, d ExtensionDependent)) {
 	classes, schemas, names := make([]string, len(targets)), make([]string, len(targets)), make([]string, len(targets))
 	for i, t := range targets {
 		classes[i] = t.class
@@ -130,8 +139,7 @@ func queryDropDependents(batch *queryBatch, live *Live, targets []dropTarget) {
 			if ord < 1 || ord > len(targets) {
 				continue
 			}
-			stmt := targets[ord-1].stmt
-			live.DropDependents[stmt] = append(live.DropDependents[stmt], newExtensionDependent(a, description))
+			add(targets[ord-1], newExtensionDependent(a, description))
 		}
 		return nil
 	}, classes, schemas, names)

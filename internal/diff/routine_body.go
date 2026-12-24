@@ -202,7 +202,13 @@ func keepLiveProcedureAttributes(p *schema.Procedure, lp *LiveProcedure) *schema
 // from its declaration, because CREATE OR REPLACE cannot make the change:
 // the DROP statement and what the live routine had that DROP discards.
 type recreatedRoutine struct {
-	drop       string
+	drop string
+	// dropped reports that drop runs before every create, since another
+	// routine that is recreated needs it gone (see
+	// recreateRoutineDependents).
+	dropped bool
+	// liveKey is the live routine's normalized signature.
+	liveKey    string
 	function   *LiveFunction
 	procedure  *LiveProcedure
 	comment    string
@@ -216,6 +222,7 @@ type recreatedRoutine struct {
 func newRecreatedRoutine(live *Live, key, drop string) recreatedRoutine {
 	return recreatedRoutine{
 		drop:       drop,
+		liveKey:    key,
 		function:   live.FunctionDefs[key],
 		procedure:  live.ProcedureDefs[key],
 		comment:    live.FunctionComments[key],
