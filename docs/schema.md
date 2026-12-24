@@ -1425,6 +1425,8 @@ Argument types may be schema-qualified, e.g. `function fn(t public.my_type):` or
 
 Type modifiers on argument types (`varchar(10)`, `numeric(6,2)`, `timestamp(0)`, `interval day to second`, PostGIS `geometry(Point,4326)`) are accepted and kept in the `CREATE` statement, but PostgreSQL discards them, so `fn(x varchar(10))` is the live `fn(x character varying)` and pgy ignores them when it matches routines. This holds for the arguments of functions, procedures and aggregates, `OUT` and `INOUT` ones included; a function's return type keeps no modifier either. Two declarations that differ only in modifiers are the same routine.
 
+`%TYPE` (`returns: app.t.id%type`, `setof app.t.id%type`, `function fn(x app.t.id%type):`, a column of `returns: table(...)`) stands for the type of a column. PostgreSQL resolves it when it creates the routine and stores only the resulting type, so pgy resolves it as well, compares that type with the live one and writes it in the `CREATE` statement. The column's type comes from the YAML, or from the database for a column the YAML doesn't declare, such as a view's or one of a system catalog. A routine doesn't follow a later change of the column on its own, so the `--unsafe` plan that changes the column's type also handles the routine: a changed return type drops and recreates a function, and a changed argument type declares a different routine (see the table below). A `%TYPE` naming a column that neither the YAML nor the database has yet, such as one of a view the same plan creates, is passed to PostgreSQL as written and needs a `dependsOn`.
+
 ```yaml
 schema public:
   function set_updated_at():
