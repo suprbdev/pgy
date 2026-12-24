@@ -2,6 +2,7 @@ package cli
 
 import (
     "context"
+    "errors"
     "os"
     "path/filepath"
     "sort"
@@ -39,13 +40,16 @@ func TestMigrateNoTransactionFile(t *testing.T) {
     ctx := context.Background()
     pool, err := pgxpool.New(ctx, dsn)
     if err != nil { t.Fatal(err) }
-    defer pool.Close()
-    cleanup := func() {
-        pool.Exec(ctx, `drop table if exists public.pgytest_cli_ntx`) //nolint
-        pool.Exec(ctx, `delete from pgy.migrations where version between 9201 and 9203`) //nolint
+    t.Cleanup(pool.Close)
+    cleanup := func() error {
+        _, dropErr := pool.Exec(ctx, `drop table if exists public.pgytest_cli_ntx`)
+        _, deleteErr := pool.Exec(ctx, `delete from pgy.migrations where version between 9201 and 9203`)
+        return errors.Join(dropErr, deleteErr)
     }
-    cleanup()
-    t.Cleanup(cleanup)
+    _ = cleanup()
+    t.Cleanup(func() {
+        if err := cleanup(); err != nil { t.Errorf("cleanup: %v", err) }
+    })
     dir := t.TempDir()
     writeFiles(t, dir, map[string]string{
         "9201_a.sql": "create table public.pgytest_cli_ntx (a int, b int);\n",
