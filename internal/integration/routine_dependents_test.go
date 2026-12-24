@@ -347,6 +347,19 @@ func TestIntegrationRoutineRecreateWithDependents(t *testing.T) {
 				create function tg() returns trigger language plpgsql as 'begin return new; end';
 				create trigger hand_t before insert on item for each row when (f(new.id) > 0) execute function tg()`,
 			opts: diff.Options{Prune: true}},
+		{name: "return type that follows a column", old: strings.Replace(oldRoutine, "integer", "public.item.n%TYPE", 1), new: strings.Replace(oldRoutine, "integer", "public.item.n%TYPE", 1), before: `
+  table item:
+    columns:
+      id: {type: int, primaryKey: true}
+      n: {type: int}
+    policies:
+      read: {for: select, using: "public.f(id) > 0"}`, after: `
+  table item:
+    columns:
+      id: {type: int, primaryKey: true}
+      n: {type: bigint}
+    policies:
+      read: {for: select, using: "public.f(id) > 0"}`, want: []string{`drop function "public"."f"(p int);`}},
 		{name: "column type change", before: `
   table item:
     columns:

@@ -31,13 +31,18 @@ func TestDiffStrictExpressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close()
+	t.Cleanup(admin.Close)
 	const name = "pgytest_cli_strict_expressions"
-	drop := func() {
-		admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`) //nolint
+	drop := func() error {
+		_, err := admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`)
+		return err
 	}
-	drop()
-	t.Cleanup(drop)
+	_ = drop()
+	t.Cleanup(func() {
+		if err := drop(); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	if _, err := admin.Exec(ctx, `create database `+name); err != nil {
 		t.Fatal(err)
 	}

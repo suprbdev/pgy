@@ -40,10 +40,17 @@ func TestMigratePolicyTimeouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
-	cleanup := func() { _, _ = pool.Exec(context.Background(), `drop schema if exists pgytest_cli_timeouts cascade`) }
-	cleanup()
-	t.Cleanup(cleanup)
+	t.Cleanup(pool.Close)
+	cleanup := func() error {
+		_, err := pool.Exec(context.Background(), `drop schema if exists pgytest_cli_timeouts cascade`)
+		return err
+	}
+	_ = cleanup()
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
@@ -84,12 +91,16 @@ func TestStrictConcurrentIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	sch := "pgytest_strict_concurrent"
 	if _, err := pool.Exec(ctx, "drop schema if exists "+sch+" cascade; create schema "+sch+"; create table "+sch+".t (id int primary key, b int, c int)"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "drop schema if exists "+sch+" cascade") })
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), "drop schema if exists "+sch+" cascade"); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "s.yml"), "schema "+sch+":\n  table t:\n    columns: {id: {type: int, primaryKey: true}, b: {type: int, nullable: true}, c: {type: int, nullable: true}}\n    indexes: {t_b: {columns: [b]}, t_c: {columns: [c], concurrently: true}}\n")
 	cfg := strictConfig(t, dir, &CIConfig{FailOn: []string{"policy"}}, dsn)

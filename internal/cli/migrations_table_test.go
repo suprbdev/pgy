@@ -38,12 +38,15 @@ func TestMigrateWithCustomMigrationsTable(t *testing.T) {
     ctx := context.Background()
     pool, err := pgxpool.New(ctx, dsn)
     if err != nil { t.Fatal(err) }
-    defer pool.Close()
-    cleanup := func() {
-        pool.Exec(ctx, `drop schema if exists pgytest_cli_ops cascade`) //nolint
+    t.Cleanup(pool.Close)
+    cleanup := func() error {
+        _, err := pool.Exec(ctx, `drop schema if exists pgytest_cli_ops cascade`)
+        return err
     }
-    cleanup()
-    t.Cleanup(cleanup)
+    _ = cleanup()
+    t.Cleanup(func() {
+        if err := cleanup(); err != nil { t.Errorf("cleanup: %v", err) }
+    })
 
     dir := t.TempDir()
     writeFiles(t, dir, map[string]string{"9101_a.sql": "create schema if not exists pgytest_cli_ops;\n"})

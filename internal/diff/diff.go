@@ -204,6 +204,10 @@ type Live struct{
     // CompositeAttributes: "schema.type" -> attribute name -> format_type, for
     // ALTER TYPE ... ADD / ALTER / DROP ATTRIBUTE
     CompositeAttributes map[string]map[string]string
+    // ColumnTypes holds the types of the columns that declared routines
+    // name with %TYPE and that Tables and CompositeAttributes don't have
+    // (see IntrospectColumnTypes); nil when they were not looked up.
+    ColumnTypes map[RelationColumn]string
     // CompositeCollations: "schema.type" -> attribute -> COLLATE, for
     // attributes whose collation differs from their type's default
     CompositeCollations map[string]map[string]string
@@ -3097,6 +3101,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     if settled != nil { opts.Prune = false }
     live = withExtensionObjects(live, desired)
     desired = withExternal(desired, opts)
+    desired = ResolveColumnTypes(live, desired, desired, opts)
     desired, settingWarnings := withoutUnknownSettings(live, desired)
     desired = withUnmovedExtensions(live, desired)
     live = routinesAfterMoves(live.scoped(), desired)

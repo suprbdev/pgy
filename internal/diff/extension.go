@@ -329,6 +329,7 @@ func versionLess(a, b string) bool {
 // kinds (see orderDrops), and a routine is replaced as if nothing used it.
 func IntrospectExtensions(ctx context.Context, pool *pgxpool.Pool, live *Live, desired *schema.Database, opts Options) error {
     if live == nil || desired == nil || pool == nil { return nil }
+    desired = ResolveColumnTypes(live, desired, desired, opts)
     create, update := false, false
     moving, updating := []string{}, []string{}
     for _, ext := range desired.Extensions {

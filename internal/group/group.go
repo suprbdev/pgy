@@ -98,6 +98,8 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
         return schema.Merge(dbs)
     }
     full := merge(func(string) bool { return true })
+    for p, d := range files { files[p] = diff.ResolveColumnTypes(live, d, full, opts) }
+    full = diff.ResolveColumnTypes(live, full, full, opts)
     ix := newIndex(full)
     ordered := order(groups, files, ix, diff.Recreations(live, full, opts))
     declaredBy := lastDeclaring(ordered, files)

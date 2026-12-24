@@ -19,6 +19,7 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
         forgetDrops(out, drops)
         return out
     }
+    desired = ResolveColumnTypes(out, desired, desired, Options{Unsafe: true})
     desired = withUnmovedExtensions(out, desired)
     desired = expandAllPrivileges(desired, out.ServerVersion)
     out, _ = applyRenames(out, desired)
@@ -967,6 +968,7 @@ func cloneLive(l *Live) *Live {
         Extensions:         cloneSet(l.Extensions),
         ExtensionDefs:      cloneMap(l.ExtensionDefs, func(e *LiveExtension) *LiveExtension { c := *e; return &c }),
         AvailableExtensions: l.AvailableExtensions,
+        ColumnTypes:        l.ColumnTypes,
         Views:              cloneSet(l.Views),
         MatViews:           cloneSet(l.MatViews),
         ViewOptions:        cloneMap(l.ViewOptions, func(m map[string]string) map[string]string { return cloneMap(m, nil) }),

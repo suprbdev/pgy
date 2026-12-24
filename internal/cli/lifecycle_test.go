@@ -26,11 +26,18 @@ func TestLifecycleDiffCommitMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	const sch = "pgytest_cli_lifecycle"
-	cleanup := func() { pool.Exec(context.Background(), `drop schema if exists `+sch+` cascade`) } //nolint
-	cleanup()
-	t.Cleanup(cleanup)
+	cleanup := func() error {
+		_, err := pool.Exec(context.Background(), `drop schema if exists `+sch+` cascade`)
+		return err
+	}
+	_ = cleanup()
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	var version int
 	if err := pool.QueryRow(ctx, "select current_setting('server_version_num')::int").Scan(&version); err != nil {
 		t.Fatal(err)

@@ -31,13 +31,16 @@ func TestMigrateRetriesOnLockTimeout(t *testing.T) {
     ctx := context.Background()
     pool, err := pgxpool.New(ctx, dsn)
     if err != nil { t.Fatal(err) }
-    defer pool.Close()
-    cleanup := func() {
-        pool.Exec(ctx, `drop table if exists public.pgytest_cli_retry`) //nolint
-        pool.Exec(ctx, `delete from pgy.migrations where version between 9301 and 9302`) //nolint
+    t.Cleanup(pool.Close)
+    cleanup := func() error {
+        _, dropErr := pool.Exec(ctx, `drop table if exists public.pgytest_cli_retry`)
+        _, deleteErr := pool.Exec(ctx, `delete from pgy.migrations where version between 9301 and 9302`)
+        return errors.Join(dropErr, deleteErr)
     }
-    cleanup()
-    t.Cleanup(cleanup)
+    _ = cleanup()
+    t.Cleanup(func() {
+        if err := cleanup(); err != nil { t.Errorf("cleanup: %v", err) }
+    })
     dir := t.TempDir()
     writeFiles(t, dir, map[string]string{"9301_a.sql": "create table public.pgytest_cli_retry (a int);\n"})
     run := func(args ...string) error {
@@ -80,13 +83,16 @@ func TestMigrateAppliesBeginAtomicBodies(t *testing.T) {
     ctx := context.Background()
     pool, err := pgxpool.New(ctx, dsn)
     if err != nil { t.Fatal(err) }
-    defer pool.Close()
-    cleanup := func() {
-        pool.Exec(ctx, `drop table if exists public.pgytest_cli_atomic cascade; drop function if exists public.pgytest_cli_atomic_f(int); drop procedure if exists public.pgytest_cli_atomic_p()`) //nolint
-        pool.Exec(ctx, `delete from pgy.migrations where version = 9401`) //nolint
+    t.Cleanup(pool.Close)
+    cleanup := func() error {
+        _, dropErr := pool.Exec(ctx, `drop table if exists public.pgytest_cli_atomic cascade; drop function if exists public.pgytest_cli_atomic_f(int); drop procedure if exists public.pgytest_cli_atomic_p()`)
+        _, deleteErr := pool.Exec(ctx, `delete from pgy.migrations where version = 9401`)
+        return errors.Join(dropErr, deleteErr)
     }
-    cleanup()
-    t.Cleanup(cleanup)
+    _ = cleanup()
+    t.Cleanup(func() {
+        if err := cleanup(); err != nil { t.Errorf("cleanup: %v", err) }
+    })
     dir := t.TempDir()
     writeFiles(t, dir, map[string]string{"9401_atomic.sql": `create table public.pgytest_cli_atomic (id int);
 create function public.pgytest_cli_atomic_f(a int) returns int language sql
