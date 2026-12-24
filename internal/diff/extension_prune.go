@@ -32,6 +32,8 @@ type ExtensionDependent struct {
 	// object is the "schema.name" of the object itself, of the relation or
 	// composite type it is part of, or of the domain a constraint is on.
 	object string
+	// args holds the identity arguments of a routine.
+	args string
 }
 
 // maxListedDependents is how many dependents a warning about a kept object
@@ -309,7 +311,8 @@ type dependentAddress struct {
 	// root is the "schema.name" of the partitioned index at the top of the
 	// tree an index is a partition of.
 	root string
-	// args holds the identity arguments of a routine.
+	// args holds the identity arguments of a routine, or the name of a
+	// constraint on a domain.
 	args string
 	// typeName is the "schema.name" of a type, or of the domain a
 	// constraint is on.
@@ -319,7 +322,7 @@ type dependentAddress struct {
 // newExtensionDependent returns the dependent at address a, which
 // PostgreSQL describes as description.
 func newExtensionDependent(a dependentAddress, description string) ExtensionDependent {
-	d := ExtensionDependent{Description: description, kind: a.kind}
+	d := ExtensionDependent{Description: description, kind: a.kind, args: a.args}
 	add := func(format string, args ...any) {
 		d.RemovedBy = append(d.RemovedBy, fmt.Sprintf(format, args...))
 	}
@@ -338,6 +341,9 @@ func newExtensionDependent(a dependentAddress, description string) ExtensionDepe
 	}
 	if a.table != "" {
 		d.relation, d.name = a.table, owner
+	}
+	if a.kind == "domain constraint" {
+		d.name = a.args
 	}
 	switch a.kind {
 	case "table", "foreign table", "view", "materialized view", "view column", "materialized view column", "publication relation":
@@ -401,7 +407,7 @@ func dependentsQuery(inner string) string {
         select x.key, x.owner, a.type, a.object_names,
                coalesce(tn.nspname || '.' || t.relname, ''),
                coalesce(rn.nspname || '.' || r.relname, ''),
-               case when x.classid = 'pg_proc'::regclass then coalesce(pg_get_function_identity_arguments(x.objid), '') else '' end,
+               case when x.classid = 'pg_proc'::regclass then coalesce(pg_get_function_identity_arguments(x.objid), '') when con.contypid <> 0 then con.conname::text else '' end,
                coalesce(yn.nspname || '.' || y.typname, ''),
                coalesce(pg_describe_object(x.classid, x.objid, x.objsubid), '')
         from (` + inner + `

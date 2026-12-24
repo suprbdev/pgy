@@ -210,6 +210,7 @@ func (r *renamer) moveRelation(old, new string) {
     moveKey(l.RelComments, old, new)
     moveKey(l.Owners, "rel:"+old, "rel:"+new)
     moveKey(l.Partitions, old, new)
+    moveKey(l.ViewUsers, old, new)
     moveKey(l.TableData, old, new)
     r.moveDependents(old, new)
     r.retypeReturns(typeRewriter(old, new))
@@ -284,6 +285,7 @@ func (r *renamer) renameDependents(edit func(d *ExtensionDependent)) {
     }
     l := r.l
     if l.DropDependents != nil { l.DropDependents = cloneMap(l.DropDependents, edited) }
+    if l.ViewUsers != nil { l.ViewUsers = cloneMap(l.ViewUsers, edited) }
     for _, lf := range l.FunctionDefs {
         if lf != nil { lf.Dependents = edited(lf.Dependents) }
     }

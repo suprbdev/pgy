@@ -317,15 +317,16 @@ func versionLess(a, b string) bool {
 // extensions and their requirements when one has to be created or updated,
 // the update paths of the installed ones and the views and routines that
 // use them when a version differs, the member names of extensions declared
-// in another schema than they are in, and the objects that use an extension,
-// a routine or another object opts lets pruning drop. Without it the plan
-// is still valid:
+// in another schema than they are in, the objects that use an extension,
+// a routine or another object opts lets pruning drop, and those that use a
+// routine --unsafe drops and creates again. Without it the plan is still
+// valid:
 // statements are ordered by dependsOn and the requirements of PostgreSQL's
 // own extensions, nothing is checked against the server, objects that
 // follow a moved extension are compared in their old spelling, and ALTER
 // EXTENSION ... UPDATE, DROP EXTENSION and the drops of pruned objects are
 // planned without looking for dependents, the latter in a fixed order of
-// kinds (see orderDrops).
+// kinds (see orderDrops), and a routine is replaced as if nothing used it.
 func IntrospectExtensions(ctx context.Context, pool *pgxpool.Pool, live *Live, desired *schema.Database, opts Options) error {
     if live == nil || desired == nil || pool == nil { return nil }
     desired = ResolveColumnTypes(live, desired, desired, opts)
@@ -347,8 +348,9 @@ func IntrospectExtensions(ctx context.Context, pool *pgxpool.Pool, live *Live, d
     routines := prunableRoutines(live, desired, opts)
     targets := dropTargets(live, desired, opts)
     if opts.Unsafe && opts.Prune { live.DropDependents = map[string][]ExtensionDependent{} }
-    if !create && !update && len(moving) == 0 && len(prunable) == 0 && len(routines) == 0 && len(targets) == 0 { return nil }
     batch := &queryBatch{}
+    recreating := queryRecreatedDependents(batch, live, desired)
+    if !create && !update && !recreating && len(moving) == 0 && len(prunable) == 0 && len(routines) == 0 && len(targets) == 0 { return nil }
     if create || update {
         available := map[string]*AvailableExtension{}
         batch.add(`
@@ -422,7 +424,7 @@ func IntrospectExtensions(ctx context.Context, pool *pgxpool.Pool, live *Live, d
         })
     }
     if len(prunable) > 0 { queryExtensionDependents(batch, live, prunable) }
-    if len(routines) > 0 { queryRoutineDependents(batch, routines) }
+    if len(routines) > 0 && !recreating { queryRoutineDependents(batch, routines) }
     if len(targets) > 0 { queryDropDependents(batch, live, targets) }
     return batch.run(ctx, pool)
 }
