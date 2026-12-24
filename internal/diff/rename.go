@@ -33,6 +33,13 @@ func applyRenames(live *Live, desired *schema.Database) (*Live, []string) {
     return r.l, r.stmts
 }
 
+// AfterRenames returns live as it is once the renames desired declares have
+// run. live itself is not changed.
+func AfterRenames(live *Live, desired *schema.Database) *Live {
+    out, _ := applyRenames(live, desired)
+    return out
+}
+
 type renamer struct {
     l     *Live
     stmts []string

@@ -97,14 +97,16 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     full := merge(func(string) bool { return true })
     ix := newIndex(full)
     ordered := order(groups, files, ix)
-    settledIn := settledGroups(ordered, files)
-    laterRows := rowsAfterLaterDrops(live, full, settledIn)
+    declaredBy := lastDeclaring(ordered, files)
+    referencedBy := diff.ReferencedByDrops(live, full)
+    renamed := diff.AfterRenames(live, full)
 
     steps := []Step{}
     included := map[string]bool{}
     var prev *schema.Database
     var pending []diff.Warning
     var dropped []string
+    settled := map[string]bool{}
     for i, g := range ordered {
         for _, f := range g.Files { included[f] = true }
         cur := merge(func(p string) bool { return included[p] })
@@ -115,7 +117,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
         cur.Languages, cur.ForeignDataWrappers = full.Languages, full.ForeignDataWrappers
         cur.EventTriggers, cur.Publications = nil, nil
         if i == len(ordered)-1 { cur.EventTriggers, cur.Publications = full.EventTriggers, full.Publications }
-        (&availability{ix: ix, cur: cur, live: live}).deferUnready()
+        waiting := (&availability{ix: ix, cur: cur, live: live, renamed: renamed}).deferUnready()
         if prev != nil {
             for k, vw := range cur.Views {
                 if pv := prev.Views[k]; vw != nil && pv != nil {
@@ -154,9 +156,17 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
         last := i == len(ordered)-1
         stepOpts := opts
         if !last {
-            step := i
-            stepOpts.Settled = func(rel string) bool { at, ok := settledIn[rel]; return ok && at == step }
-            stepOpts.LaterRows = func(rel string) bool { return laterRows[rel] }
+            now := map[string]bool{}
+            for rel, at := range declaredBy {
+                if at <= i && !settled[rel] && !waiting[rel] { now[rel], settled[rel] = true, true }
+            }
+            stepOpts.Settled = func(rel string) bool { return now[rel] }
+            stepOpts.LaterRows = func(rel string) bool {
+                for _, r := range referencedBy[rel] {
+                    if !settled[r] { return true }
+                }
+                return false
+            }
         }
         p := diff.PlanWith(diff.Simulate(live, prev, dropped...), cur, stepOpts)
         p.Warnings = append(pending, diff.KeepExisting(p.Warnings, live, full)...)
@@ -179,33 +189,19 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     return steps, nil
 }
 
-// settledGroups returns, for each table and view the files of groups
-// declare, the index of the last group that declares it: the step of a split
-// plan that drops the parts of it no file declares (see diff.Options.Settled).
-func settledGroups(groups []Group, files map[string]*schema.Database) map[string]int {
+// lastDeclaring returns, for each table and view the files of groups declare,
+// the index of the last group that declares it. The step of that group drops
+// the parts of it no file declares (see diff.Options.Settled), unless one of
+// its live parts still waits for a later group (see
+// availability.deferUnready): then the first step without such a part does,
+// so that the part is replaced and not dropped.
+func lastDeclaring(groups []Group, files map[string]*schema.Database) map[string]int {
     out := map[string]int{}
     for gi, g := range groups {
         for _, f := range g.Files {
             for _, r := range declared(files[f]) {
                 if r.kind == kindTable || r.kind == kindView { out[r.key] = gi }
             }
-        }
-    }
-    return out
-}
-
-// rowsAfterLaterDrops returns the tables whose undeclared data rows a split
-// plan deletes in its last step rather than in the group settling them (see
-// settledGroups): those a foreign key references that a later group drops,
-// on a table no file declares or on a table a later group settles (see
-// diff.ReferencedByDrops).
-func rowsAfterLaterDrops(live *diff.Live, full *schema.Database, settledIn map[string]int) map[string]bool {
-    out := map[string]bool{}
-    for table, referencing := range diff.ReferencedByDrops(live, full) {
-        at, ok := settledIn[table]
-        if !ok { continue }
-        for _, r := range referencing {
-            if dropAt, declared := settledIn[r]; !declared || dropAt > at { out[table] = true }
         }
     }
     return out
