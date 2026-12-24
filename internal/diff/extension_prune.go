@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -28,10 +29,13 @@ type ExtensionDependent struct {
 	// name is the object's name in relation, or the "schema.name" of an
 	// index or a statistics object.
 	name string
+	// object is the "schema.name" of the object itself, of the relation or
+	// composite type it is part of, or of the domain a constraint is on.
+	object string
 }
 
-// maxListedDependents is how many dependents a warning about a kept
-// extension names before it counts the rest.
+// maxListedDependents is how many dependents a warning about a kept object
+// names before it counts the rest.
 const maxListedDependents = 3
 
 // prunableExtensions returns the installed extensions that --unsafe --prune
@@ -157,11 +161,7 @@ func planExtensionDrops(plan *PlanDiff, live *Live, desired *schema.Database, op
 			continue
 		}
 		delete(drop, name)
-		listed := strings.Join(users[:min(len(users), maxListedDependents)], ", ")
-		if more := len(users) - maxListedDependents; more > 0 {
-			listed += fmt.Sprintf(" and %d more", more)
-		}
-		plan.Warnings = append(plan.Warnings, Warning{Kind: "dependents", Message: fmt.Sprintf("extension %s is not listed under extensions but still in use (%s), so it is kept; pgy diff drops it once nothing depends on it, or list it under extensions or prune.keep_extensions to keep it for good", name, listed)})
+		plan.Warnings = append(plan.Warnings, Warning{Kind: "dependents", Message: fmt.Sprintf("extension %s is not listed under extensions but still in use (%s), so it is kept; pgy diff drops it once nothing depends on it, or list it under extensions or prune.keep_extensions to keep it for good", name, listDependents(users))})
 	}
 	keepRequired(drop, live, desired)
 	if len(drop) == 0 {
@@ -330,6 +330,7 @@ func newExtensionDependent(a dependentAddress, description string) ExtensionDepe
 	}
 	owner := strings.Join(a.names[:min(len(a.names), 2)], ".")
 	fq := pqIdent(owner)
+	d.object = cmp.Or(a.typeName, owner)
 	part := ""
 	if len(a.names) == 3 {
 		part = quoteIdent(a.names[2])
@@ -339,7 +340,7 @@ func newExtensionDependent(a dependentAddress, description string) ExtensionDepe
 		d.relation, d.name = a.table, owner
 	}
 	switch a.kind {
-	case "table", "foreign table", "view", "materialized view", "view column", "materialized view column":
+	case "table", "foreign table", "view", "materialized view", "view column", "materialized view column", "publication relation":
 		relation(owner)
 	case "table column", "foreign table column", "default value":
 		relation(owner)
@@ -364,6 +365,9 @@ func newExtensionDependent(a dependentAddress, description string) ExtensionDepe
 		}
 		if a.table != "" {
 			relation(a.table)
+		}
+		if a.kind == "index" && a.table != "" && len(a.names) == 2 {
+			add("alter table %s drop constraint %s", pqIdent(a.table), quoteIdent(a.names[1]))
 		}
 	case "composite type", "composite type column":
 		add("drop type %s", fq)

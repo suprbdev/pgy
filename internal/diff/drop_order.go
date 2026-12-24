@@ -73,7 +73,8 @@ func dropTargets(live *Live, desired *schema.Database, opts Options) []dropTarge
 // queryDropDependents adds to batch the query that fills DropDependents for
 // targets, like queryRoutineDependents does for routines: the objects with a
 // normal dependency on one of them, on its row, array or multirange type, or
-// on a sequence one of its columns owns.
+// on a sequence one of its columns owns. The constructor functions of range
+// types are left out, since they go with their type.
 func queryDropDependents(batch *queryBatch, live *Live, targets []dropTarget) {
 	classes, schemas, names := make([]string, len(targets)), make([]string, len(targets)), make([]string, len(targets))
 	for i, t := range targets {
@@ -115,7 +116,10 @@ func queryDropDependents(batch *queryBatch, live *Live, targets []dropTarget) {
             )
             select distinct ref.ord, d.classid, d.objid, d.objsubid, ''
             from ref
-            join pg_depend d on d.refclassid = ref.classid and d.refobjid = ref.objid and d.deptype = 'n'`), func(rows pgx.Rows) error {
+            join pg_depend d on d.refclassid = ref.classid and d.refobjid = ref.objid and d.deptype = 'n'
+            where not (d.classid = 'pg_proc'::regclass and exists (
+                select 1 from pg_depend i
+                where i.classid = d.classid and i.objid = d.objid and i.refclassid = 'pg_type'::regclass and i.deptype = 'i'))`), func(rows pgx.Rows) error {
 		for rows.Next() {
 			var ord int
 			var owner, description string

@@ -6,6 +6,7 @@ import (
     "fmt"
     "math"
     "regexp"
+    "slices"
     "sort"
     "strconv"
     "strings"
@@ -3132,7 +3133,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     // a table->function->table cycle.
     deferredTriggers := []string{}
     // Column drops go after the policy and publication drops, which may use the columns.
-    columnDrops := []string{}
+    columnDrops, droppedColumns := []string{}, []*columnDrop{}
     plan := &PlanDiff{Warnings: recreateWarnings, parts: newPartitionIndexPlan(live, desired)}
 
     // ROLES HAVE HIGHEST PRIORITY - cluster-level, referenced by grants,
@@ -3786,12 +3787,14 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
                     sort.SliceStable(dropCols, func(i, j int) bool { return lt.Columns[dropCols[i]].Generated != "" && lt.Columns[dropCols[j]].Generated == "" })
                     leftOut := map[string]bool{}
                     for _, cn := range dropCols {
-                        if w, prunable := columnDropBlocked(live, desired, fq, cn, leftOut, prune, settled); w != nil {
+                        if w, prunable := columnDropBlocked(live, desired, fq, cn, leftOut, prune, settled, nil); w != nil {
                             if settled == nil { plan.Warnings = append(plan.Warnings, *w) }
                             leftOut[cn] = prunable
                             continue
                         }
-                        columnDrops = append(columnDrops, fmt.Sprintf("alter table %s drop column %s;", pqIdent(fq), quoteIdent(cn)))
+                        drop := &columnDrop{table: fq, column: cn, leftOut: leftOut}
+                        droppedColumns = append(droppedColumns, drop)
+                        columnDrops = append(columnDrops, drop.statement())
                     }
                 }
             }
@@ -3822,17 +3825,19 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     if len(dataDeletes) > 0 && dataDefersEvents(live, desired) { dataDeletes = append(dataDeletes, "set constraints all immediate;") }
     plan.Drops = append(dataDeletes, plan.Drops...)
     if prune && settled != nil {
-        early, _, _ := planPrune(live, desired, opts.MigrationsTable, plan.Drops, settled)
-        plan.Drops = append(early, plan.Drops...)
+        pruned := planPrune(live, desired, opts.MigrationsTable, prunePlanned{drops: plan.Drops}, settled)
+        plan.Drops = append(pruned.early, plan.Drops...)
     }
     if opts.Unsafe && opts.Prune {
-        early, late, pruneWarnings := planPrune(live, desired, opts.MigrationsTable, plan.Drops, nil)
-        plan.Drops = append(orderDrops(live, append(append(early, plan.Drops...), late...)), lateDataDeletes...)
+        statements := slices.Concat(opts.Earlier, plan.ExtensionUpdates, plan.Prelude, viewDrops, partitionDetaches, plan.Creates, plan.Alters, plan.Concurrent)
+        pruned := planPrune(live, desired, opts.MigrationsTable, prunePlanned{drops: plan.Drops, statements: statements, columns: droppedColumns}, nil)
+        plan.Drops = slices.DeleteFunc(plan.Drops, func(stmt string) bool { return pruned.keptColumns[stmt] })
+        plan.Drops = append(orderDrops(live, append(append(pruned.early, plan.Drops...), pruned.late...)), lateDataDeletes...)
         if len(lateDataDeletes) > 0 && dataDefersEvents(live, desired) { plan.Drops = append(plan.Drops, "set constraints all immediate;") }
-        plan.Warnings = append(plan.Warnings, pruneWarnings...)
-        _, inheritWarnings := keptInheritanceChildren(live, desired, opts.MigrationsTable)
+        plan.Warnings = append(plan.Warnings, pruned.warnings...)
+        _, inheritWarnings := keptInheritanceChildren(live, desired, opts.MigrationsTable, pruned.kept)
         plan.Warnings = append(plan.Warnings, inheritWarnings...)
-        serverDrops, serverWarnings := pruneServers(live, desired, opts.MigrationsTable)
+        serverDrops, serverWarnings := pruneServers(live, desired, opts.MigrationsTable, pruned.kept)
         plan.Drops = append(plan.Drops, serverDrops...)
         plan.Warnings = append(plan.Warnings, serverWarnings...)
         wrapperDrops, wrapperWarnings := pruneWrappers(live, desired, serverDrops)

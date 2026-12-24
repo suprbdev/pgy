@@ -3,6 +3,7 @@ package diff
 import (
     "fmt"
     "regexp"
+    "slices"
     "strconv"
     "strings"
 
@@ -264,6 +265,54 @@ func (r *renamer) moveDependents(old, new string) {
         views[rename(v)] = ws
     }
     l.ViewDependents = views
+    r.renameDependents(func(d *ExtensionDependent) {
+        d.replaceName(old, new)
+        if d.relation == old { d.relation = new }
+    })
+}
+
+// renameDependents applies edit to a copy of each dependent of the objects
+// pruning may drop.
+func (r *renamer) renameDependents(edit func(d *ExtensionDependent)) {
+    edited := func(deps []ExtensionDependent) []ExtensionDependent {
+        out := slices.Clone(deps)
+        for i := range out {
+            out[i].RemovedBy = slices.Clone(out[i].RemovedBy)
+            edit(&out[i])
+        }
+        return out
+    }
+    l := r.l
+    if l.DropDependents != nil { l.DropDependents = cloneMap(l.DropDependents, edited) }
+    for _, lf := range l.FunctionDefs {
+        if lf != nil { lf.Dependents = edited(lf.Dependents) }
+    }
+    for _, lp := range l.ProcedureDefs {
+        if lp != nil { lp.Dependents = edited(lp.Dependents) }
+    }
+    for _, le := range l.ExtensionDefs {
+        if le != nil { le.Dependents = edited(le.Dependents) }
+    }
+}
+
+// replaceName renames object old, "schema.name", to new in d.
+func (d *ExtensionDependent) replaceName(old, new string) {
+    for i, stmt := range d.RemovedBy { d.RemovedBy[i] = strings.ReplaceAll(stmt, pqIdent(old), pqIdent(new)) }
+    if d.object == old { d.object = new }
+    if d.name == old { d.name = new }
+}
+
+// renamePart renames part old of relation fq in the dependents. part is
+// column or constraint.
+func (r *renamer) renamePart(fq, part, old, new string) {
+    drop := "alter table " + pqIdent(fq) + " drop " + part + " "
+    r.renameDependents(func(d *ExtensionDependent) {
+        for i, stmt := range d.RemovedBy {
+            if stmt != drop+quoteIdent(old) { continue }
+            d.RemovedBy[i] = drop + quoteIdent(new)
+            if d.name == old { d.name = new }
+        }
+    })
 }
 
 // moveColumnDependents renames column old of relation fq to new in
@@ -276,6 +325,7 @@ func (r *renamer) moveColumnDependents(fq, old, new string) {
             if ds[i].Kind == "generated" && ds[i].Table == fq && ds[i].Name == old { ds[i].Name = new }
         }
     }
+    r.renamePart(fq, "column", old, new)
 }
 
 func (r *renamer) types(d *schema.Database) {
@@ -378,6 +428,11 @@ func (r *renamer) moveType(old, new string) {
         if sig == lp.Signature { continue }
         r.moveProcedure(norm, normalizeFunctionSignature(sig), sig)
     }
+    r.renameDependents(func(d *ExtensionDependent) {
+        d.replaceName(old, new)
+        if d.kind != "function" && d.kind != "procedure" && d.kind != "aggregate" { return }
+        for i, stmt := range d.RemovedBy { d.RemovedBy[i] = renameInArgs(stmt, inArgs, printedRelation(new)) }
+    })
 }
 
 // renameInArgs replaces a type name inside the argument list of a routine
@@ -408,6 +463,7 @@ func (r *renamer) routines(d *schema.Database) {
         r.stmts = append(r.stmts, relocateStmts("function", old, name, grantFuncArgs(f.ArgsSig))...)
         sig := name + lf.Signature[strings.IndexByte(lf.Signature, '('):]
         r.moveFunction(oldNorm, newNorm, sig)
+        r.renameDependents(func(d *ExtensionDependent) { if d.kind == "function" { d.replaceName(old, name) } })
         exec := regexp.MustCompile(`EXECUTE (FUNCTION|PROCEDURE) ` + relationPattern(old) + `\(`)
         for _, t := range r.allTables() {
             for n, def := range t.Triggers {
@@ -425,6 +481,7 @@ func (r *renamer) routines(d *schema.Database) {
         if lp == nil || l.ProcedureDefs[newNorm] != nil { continue }
         r.stmts = append(r.stmts, relocateStmts("procedure", old, name, grantFuncArgs(p.ArgsSig))...)
         r.moveProcedure(oldNorm, newNorm, name+lp.Signature[strings.IndexByte(lp.Signature, '('):])
+        r.renameDependents(func(d *ExtensionDependent) { if d.kind == "procedure" { d.replaceName(old, name) } })
     }
 }
 
@@ -503,6 +560,7 @@ func (r *renamer) renameIndexes(fq string, lt *LiveTable, indexes []*schema.Inde
         if !lt.Indexes[old] || lt.Indexes[name] { continue }
         r.stmts = append(r.stmts, fmt.Sprintf("alter index %s rename to %s;", pqIdent(sch+"."+old), quoteIdent(name)))
         moveIndex(lt, old, name)
+        r.renameDependents(func(d *ExtensionDependent) { d.replaceName(sch+"."+old, sch+"."+name) })
     }
 }
 
@@ -524,6 +582,7 @@ func (r *renamer) renameConstraint(fq string, lt *LiveTable, from, to string) {
     moveKey(lt.ConstraintDefs, old, name)
     moveKey(lt.ConstraintComments, old, name)
     moveKey(lt.ConstraintInherited, old, name)
+    r.renamePart(fq, "constraint", old, name)
     if lt.Indexes[old] && !lt.Indexes[name] { moveIndex(lt, old, name) }
 }
 
