@@ -9,9 +9,8 @@ import (
 // from the live one, in the type, in SETOF or, for RETURNS TABLE, in the
 // names, types or order of the columns. Schema qualifiers are ignored, and so
 // are type modifiers, which PostgreSQL doesn't keep in a function's result
-// type. An unknown type on either side never counts as changed, nor does a
-// column declared with %TYPE, which PostgreSQL stores as the type it
-// resolves to.
+// type. An unknown type on either side never counts as changed, nor does one
+// still written with %TYPE, whose column ResolveColumnTypes doesn't know.
 func returnsChanged(desired, live string) bool {
 	desired, live = withoutSQLComments(desired), withoutSQLComments(live)
 	if desired == "" || live == "" {
@@ -23,20 +22,23 @@ func returnsChanged(desired, live string) bool {
 		return true
 	}
 	if !wantTable {
-		return returnTypeKey(desired) != returnTypeKey(live)
+		return returnTypeChanged(desired, live)
 	}
 	for i := range want {
-		if foldedIdent(want[i].name) != foldedIdent(have[i].name) {
-			return true
-		}
-		if strings.HasSuffix(strings.ToLower(want[i].typ), "%type") {
-			continue
-		}
-		if returnTypeKey(want[i].typ) != returnTypeKey(have[i].typ) {
+		if foldedIdent(want[i].name) != foldedIdent(have[i].name) || returnTypeChanged(want[i].typ, have[i].typ) {
 			return true
 		}
 	}
 	return false
+}
+
+// returnTypeChanged is returnsChanged for a "[setof] type".
+func returnTypeChanged(desired, live string) bool {
+	want, have := returnTypeKey(desired), returnTypeKey(live)
+	if hasColumnTypeRef(desired) {
+		return strings.HasPrefix(want, "setof ") != strings.HasPrefix(have, "setof ")
+	}
+	return want != have
 }
 
 // returnColumn is a column of RETURNS TABLE as it is written, its name with

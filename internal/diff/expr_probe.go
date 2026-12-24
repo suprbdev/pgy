@@ -1681,6 +1681,7 @@ func probeExpressions(ctx context.Context, pool *pgxpool.Pool, live *Live, desir
 	if live == nil || desired == nil || pool == nil || live.Offline {
 		return nil
 	}
+	desired = ResolveColumnTypes(live, desired, desired, Options{})
 	plan := collectExprProbes(live, desired, all)
 	if len(plan.pending) > 0 {
 		shared, err := catalogSharedNames(ctx, pool, plan.pendingNames())

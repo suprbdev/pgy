@@ -144,6 +144,9 @@ Exit codes:
                 return err
             }
             if pool != nil {
+                if err := diff.IntrospectColumnTypes(ctx, pool, live, compiled); err != nil {
+                    return err
+                }
                 if err := diff.IntrospectExtensions(ctx, pool, live, compiled, opts); err != nil {
                     return err
                 }
