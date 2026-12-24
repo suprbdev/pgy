@@ -545,8 +545,9 @@ func forgetConstraint(lt *LiveTable, name string) {
 // don't count. prunable reports whether --prune would drop all of them.
 // When settled is set (see Options.Settled), only the triggers and rules of
 // the declared relations it accepts, and the policies their policies blocks
-// leave out, count as dropped first.
-func columnDropBlocked(live *Live, desired *schema.Database, fq, cn string, leftOut map[string]bool, prune bool, settled func(string) bool) (w *Warning, prunable bool) {
+// leave out, count as dropped first. The undeclared views in kept stay
+// despite prune.
+func columnDropBlocked(live *Live, desired *schema.Database, fq, cn string, leftOut map[string]bool, prune bool, settled func(string) bool, kept map[string]bool) (w *Warning, prunable bool) {
     managed := managedSchemas(desired)
     exists := func(v string) bool { return live.Views[v] || live.MatViews[v] }
     inScope := func(rel string) bool { return settled == nil || settled(rel) }
@@ -560,7 +561,7 @@ func columnDropBlocked(live *Live, desired *schema.Database, fq, cn string, left
             vw := desired.Views[d.Name]
             if !exists(d.Name) || vw != nil && strings.TrimSpace(vw.Query) != "" { continue }
             schemaName, _, _ := strings.Cut(d.Name, ".")
-            canPrune = settled == nil && vw == nil && managed[schemaName] && !live.ExtensionMembers["rel:"+d.Name]
+            canPrune = settled == nil && vw == nil && !kept[d.Name] && managed[schemaName] && !live.ExtensionMembers["rel:"+d.Name]
             names = append(names, "view "+d.Name)
             if d.Kind == "matview" { names[len(names)-1] = "materialized " + names[len(names)-1] }
         case "trigger", "rule":

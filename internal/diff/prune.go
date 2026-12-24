@@ -63,6 +63,10 @@ type Options struct {
     // since a table or foreign key a later step drops may still reference
     // them (see ReferencedByDrops).
     LaterRows func(relation string) bool
+    // Earlier holds the statements of the earlier steps of a plan split by
+    // schema file. What they change no longer keeps Prune from dropping an
+    // object it used in the snapshot.
+    Earlier []string
 }
 
 // ReferencedByDrops returns the tables whose live data rows --prune deletes
@@ -127,8 +131,9 @@ func referencedByDrops(live *Live, desired *schema.Database) map[string][]string
 // role whose privileges the connecting role lacks (see Live.OwnerRoles)
 // with a warning, and so are the
 // undeclared triggers, constraints and indexes of a declared table it does
-// not own. A routine that objects the plan keeps still use (see
-// LiveFunction.Dependents) is kept too, with a warning.
+// not own. An object that something the plan keeps still uses (see
+// Live.DropDependents and LiveFunction.Dependents) is kept too, with a
+// warning, and so is what it uses in turn (see pruneSet.settle).
 //
 // When settled is set (see Options.Settled), only the triggers,
 // constraints, indexes, statistics and rules of the declared tables and
@@ -140,9 +145,10 @@ func referencedByDrops(live *Live, desired *schema.Database) map[string][]string
 // objects may still reference until then (tables, routines, sequences,
 // domains, types). Objects of one kind are dropped in a single statement so
 // dependencies among them do not dictate an order; those between kinds that
-// this order does not fit are up to orderDrops. planned holds the drops
-// the rest of the plan makes, which may remove what uses a routine.
-func planPrune(live *Live, desired *schema.Database, migrationsTable string, planned []string, settled func(string) bool) (early, late []string, warnings []Warning) {
+// this order does not fit are up to orderDrops.
+func planPrune(live *Live, desired *schema.Database, migrationsTable string, planned prunePlanned, settled func(string) bool) prunePlan {
+    var early, late []string
+    var warnings []Warning
     if migrationsTable == "" { migrationsTable = "pgy.migrations" }
     inScope := pruneScope(live, desired)
     owned := func(kind, key, fq, parts string) bool {
@@ -173,28 +179,23 @@ func planPrune(live *Live, desired *schema.Database, migrationsTable string, pla
         }
         if len(drops) > 0 && owned("view", "rel:"+fq, fq, tableObjects) { early = append(early, drops...) }
     }
-    if settled != nil { return early, nil, warnings }
+    if settled != nil { return prunePlan{early: early, warnings: warnings} }
 
-    undeclared := func(kind string, liveSet map[string]bool, declared func(string) bool, extKind string) []string {
-        out := []string{}
+    var candidates []*pruneCandidate
+    undeclared := func(kind string, liveSet map[string]bool, declared func(string) bool, extKind string) {
         for _, k := range sortedKeys(liveSet) {
             if !liveSet[k] || !inScope(k) || declared(k) || live.ExtensionMembers[extKind+":"+k] || extKind == "rel" && desired.External.HasRelation(k) || !owned(kind, extKind+":"+k, k, "") { continue }
-            out = append(out, k)
+            c := &pruneCandidate{kind: kind, name: k, object: pqIdent(k)}
+            for _, stmt := range sortedKeys(removedByDrop(live, "drop "+kind+" "+c.object)) { c.dependents = append(c.dependents, live.DropDependents[stmt]...) }
+            candidates = append(candidates, c)
         }
-        return out
     }
     isView := func(k string) bool { return desired.Views[k] != nil }
-    dropList := func(kind string, keys []string) []string {
-        if len(keys) == 0 { return nil }
-        parts := make([]string, len(keys))
-        for i, k := range keys { parts[i] = pqIdent(k) }
-        return []string{fmt.Sprintf("drop %s %s;", kind, strings.Join(parts, ", "))}
-    }
-    early = append(early, dropList("view", undeclared("view", live.Views, isView, "rel"))...)
-    early = append(early, dropList("materialized view", undeclared("materialized view", live.MatViews, isView, "rel"))...)
+    undeclared("view", live.Views, isView, "rel")
+    undeclared("materialized view", live.MatViews, isView, "rel")
 
     tables, foreignTables := map[string]bool{}, map[string]bool{}
-    inheritKept, _ := keptInheritanceChildren(live, desired, migrationsTable)
+    inheritKept, _ := keptInheritanceChildren(live, desired, migrationsTable, nil)
     for k, lt := range live.Tables {
         switch {
         case lt == nil || lt.IsPartition || k == migrationsTable || inheritKept[k]:
@@ -204,26 +205,40 @@ func planPrune(live *Live, desired *schema.Database, migrationsTable string, pla
             tables[k] = true
         }
     }
-    late = append(late, dropList("foreign table", undeclared("foreign table", foreignTables, func(k string) bool { return desired.Tables[k] != nil }, "rel"))...)
-    late = append(late, dropList("table", undeclared("table", tables, func(k string) bool { return desired.Tables[k] != nil }, "rel"))...)
-
-    routinesAt := len(late)
+    undeclared("foreign table", foreignTables, func(k string) bool { return desired.Tables[k] != nil }, "rel")
+    undeclared("table", tables, func(k string) bool { return desired.Tables[k] != nil }, "rel")
 
     sequences := map[string]bool{}
     for k, ok := range live.Sequences {
         if ok && !live.OwnedSequences[k] { sequences[k] = true }
     }
-    late = append(late, dropList("sequence", undeclared("sequence", sequences, func(k string) bool { return desired.Sequences[k] != nil }, "rel"))...)
-    late = append(late, dropList("domain", undeclared("domain", live.Domains, func(k string) bool { return desired.Domains[k] != nil }, "type"))...)
-    late = append(late, dropList("type", undeclared("type", live.Types, func(k string) bool { return desired.Types[k] != nil }, "type"))...)
+    undeclared("sequence", sequences, func(k string) bool { return desired.Sequences[k] != nil }, "rel")
+    undeclared("domain", live.Domains, func(k string) bool { return desired.Domains[k] != nil }, "type")
+    undeclared("type", live.Types, func(k string) bool { return desired.Types[k] != nil }, "type")
     tsConfigs := map[string]bool{}
     for k := range live.TSConfigs { tsConfigs[k] = true }
-    early = append(early, dropList("text search configuration", undeclared("text search configuration", tsConfigs, func(k string) bool { return desired.TSConfigs[k] != nil }, "tscfg"))...)
-    late = append(late, dropList("text search dictionary", undeclared("text search dictionary", live.TSDictionaries, func(k string) bool { return desired.TSDictionaries[k] != nil }, "tsdict"))...)
-    late = append(late, dropList("collation", undeclared("collation", live.Collations, func(k string) bool { return desired.Collations[k] != nil }, "coll"))...)
-    routines, routineWarnings := pruneRoutines(live, desired, inScope, append(append(append([]string{}, planned...), early...), late...))
-    late = append(late[:routinesAt:routinesAt], append(routines, late[routinesAt:]...)...)
-    return early, late, append(warnings, routineWarnings...)
+    undeclared("text search configuration", tsConfigs, func(k string) bool { return desired.TSConfigs[k] != nil }, "tscfg")
+    undeclared("text search dictionary", live.TSDictionaries, func(k string) bool { return desired.TSDictionaries[k] != nil }, "tsdict")
+    undeclared("collation", live.Collations, func(k string) bool { return desired.Collations[k] != nil }, "coll")
+    for _, c := range routinePruneCandidates(live, desired, inScope) {
+        owner := live.Owners["proc:"+c.norm]
+        if desired.External.HasRole(owner) { continue }
+        if !live.mayDrop(owner) {
+            warnings = append(warnings, notOwnerWarning(live, c.kind+" "+c.signature, owner, ""))
+            continue
+        }
+        candidates = append(candidates, &pruneCandidate{kind: c.kind, name: c.signature, object: c.object, dependents: *c.dependents})
+    }
+
+    planned.drops = append(append([]string{}, planned.drops...), early...)
+    set := &pruneSet{live: live, desired: desired, planned: planned, candidates: candidates, keptChildren: func(kept map[string]bool) map[string]bool {
+        children, _ := keptInheritanceChildren(live, desired, migrationsTable, kept)
+        return children
+    }}
+    set.settle()
+    for _, kind := range []string{"view", "materialized view", "text search configuration"} { early = append(early, set.drops(kind)...) }
+    for _, kind := range []string{"foreign table", "table", "aggregate", "function", "procedure", "sequence", "domain", "type", "text search dictionary", "collation"} { late = append(late, set.drops(kind)...) }
+    return prunePlan{early: early, late: late, warnings: append(warnings, set.warnings...), kept: set.kept, keptColumns: set.keptColumns}
 }
 
 // pruneServers returns the DROP statements for the live servers a servers
@@ -231,12 +246,13 @@ func planPrune(live *Live, desired *schema.Database, migrationsTable string, pla
 // DROP SERVER does not remove. A server that foreign tables still use once
 // planPrune's drops have run, or that the connecting role may not drop (see
 // Live.OwnerRoles), is kept and reported instead, since dropping it would
-// fail. Without a servers block, servers are unmanaged.
-func pruneServers(live *Live, desired *schema.Database, migrationsTable string) (drops []string, warnings []Warning) {
+// fail. Without a servers block, servers are unmanaged. used holds the
+// undeclared tables planPrune kept (see prunePlan.kept).
+func pruneServers(live *Live, desired *schema.Database, migrationsTable string, used map[string]bool) (drops []string, warnings []Warning) {
     if desired.Servers == nil { return nil, nil }
     if migrationsTable == "" { migrationsTable = "pgy.migrations" }
     managed := managedSchemas(desired)
-    inheritKept, _ := keptInheritanceChildren(live, desired, migrationsTable)
+    inheritKept, _ := keptInheritanceChildren(live, desired, migrationsTable, used)
     parentOf := map[string]string{}
     for parent, children := range live.Partitions {
         for _, c := range children { parentOf[c] = parent }
@@ -245,7 +261,7 @@ func pruneServers(live *Live, desired *schema.Database, migrationsTable string) 
         for depth := 0; depth < 32 && parentOf[fq] != ""; depth++ { fq = parentOf[fq] }
         i := strings.IndexByte(fq, '.')
         lt := live.Tables[fq]
-        return lt != nil && !lt.IsPartition && i > 0 && managed[fq[:i]] && !InDottedSchema(live, fq) && desired.Tables[fq] == nil && fq != migrationsTable && !live.ExtensionMembers["rel:"+fq] && !inheritKept[fq] && !desired.External.HasRelation(fq) && live.mayDrop(live.Owners["rel:"+fq])
+        return lt != nil && !lt.IsPartition && i > 0 && managed[fq[:i]] && !InDottedSchema(live, fq) && desired.Tables[fq] == nil && fq != migrationsTable && !live.ExtensionMembers["rel:"+fq] && !inheritKept[fq] && !used[fq] && !desired.External.HasRelation(fq) && live.mayDrop(live.Owners["rel:"+fq])
     }
     users := map[string][]string{}
     for _, fq := range sortedKeys(live.Tables) {
@@ -363,63 +379,6 @@ func pruneIndexes(fq string, declared []*schema.Index, lt *LiveTable) []string {
         li := lt.IndexDefs[name]
         if li == nil || li.Constraint || li.Inherited || want[name] { continue }
         out = append(out, fmt.Sprintf("drop index %s;", pqIdent(schemaPrefix+name)))
-    }
-    return out
-}
-
-// pruneRoutines drops the routines routinePruneCandidates returns, but for
-// those an external role owns, those owned by a role whose privileges the
-// connecting role lacks and those that objects outside them still use once
-// planned, the plan's other drops, and the routine drops themselves have
-// run. The last two are reported.
-func pruneRoutines(live *Live, desired *schema.Database, inScope func(string) bool, planned []string) ([]string, []Warning) {
-    var warnings []Warning
-    candidates := []*routineCandidate{}
-    for _, c := range routinePruneCandidates(live, desired, inScope) {
-        owner := live.Owners["proc:"+c.norm]
-        if desired.External.HasRole(owner) { continue }
-        if !live.mayDrop(owner) {
-            warnings = append(warnings, notOwnerWarning(live, c.kind+" "+c.signature, owner, ""))
-            continue
-        }
-        candidates = append(candidates, c)
-    }
-    kept := map[*routineCandidate][]string{}
-    for changed := true; changed; {
-        changed = false
-        dropped := droppedObjects(append(append([]string{}, planned...), routineDrops(candidates, kept)...))
-        dropPartitions(dropped, live)
-        for _, c := range candidates {
-            if _, ok := kept[c]; ok { continue }
-            users, seen := []string{}, map[string]bool{}
-            for _, dep := range *c.dependents {
-                if dep.removedBy(dropped) || seen[dep.Description] { continue }
-                seen[dep.Description] = true
-                users = append(users, dep.Description)
-            }
-            if len(users) > 0 { kept[c], changed = users, true }
-        }
-    }
-    for _, c := range candidates {
-        users, ok := kept[c]
-        if !ok { continue }
-        listed := strings.Join(users[:min(len(users), maxListedDependents)], ", ")
-        if more := len(users) - maxListedDependents; more > 0 { listed += fmt.Sprintf(" and %d more", more) }
-        warnings = append(warnings, Warning{Kind: "dependents", Message: fmt.Sprintf("%s %s is not declared but still in use (%s), so --prune keeps it; pgy diff drops it once nothing depends on it, or declare it to keep it for good", c.kind, c.signature, listed)})
-    }
-    return routineDrops(candidates, kept), warnings
-}
-
-// routineDrops returns one DROP statement per kind for the candidates not in
-// kept: aggregates, then functions, then procedures.
-func routineDrops(candidates []*routineCandidate, kept map[*routineCandidate][]string) []string {
-    objects := map[string][]string{}
-    for _, c := range candidates {
-        if _, ok := kept[c]; !ok { objects[c.kind] = append(objects[c.kind], c.object) }
-    }
-    out := []string{}
-    for _, kind := range []string{"aggregate", "function", "procedure"} {
-        if len(objects[kind]) > 0 { out = append(out, "drop "+kind+" "+strings.Join(objects[kind], ", ")+";") }
     }
     return out
 }

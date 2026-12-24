@@ -155,13 +155,14 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     included := map[string]bool{}
     var prev *schema.Database
     var pending []diff.Warning
-    var dropped []string
+    var dropped, ran []string
     settled := map[string]bool{}
     for i, g := range ordered {
         for _, f := range g.Files { included[f] = true }
         last := i == len(ordered)-1
         cur, waiting := upTo(func(p string) bool { return included[p] }, prev, last)
         stepOpts := opts
+        stepOpts.Earlier = ran
         if !last {
             now := map[string]bool{}
             for rel, at := range declaredBy {
@@ -180,6 +181,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
         p.Warnings = append(pending, diff.KeepExisting(p.Warnings, live, full)...)
         pending = nil
         dropped = append(dropped, p.Drops...)
+        ran = append(ran, statements(p)...)
         if hasStatements(p) {
             creates := func(m Group) bool {
                 for _, f := range m.Files {

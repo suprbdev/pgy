@@ -15,7 +15,9 @@ import (
 // TimescaleDB chunks and inheritance-based partition sets do, so dropping
 // it loses data the declared parent still shows. An undeclared parent of a
 // kept child is kept as well, since DROP TABLE refuses to drop it alone.
-func keptInheritanceChildren(live *Live, desired *schema.Database, migrationsTable string) (map[string]bool, []Warning) {
+// used holds the undeclared tables kept because something uses them (see
+// prunePlan.kept), which are not returned.
+func keptInheritanceChildren(live *Live, desired *schema.Database, migrationsTable string, used map[string]bool) (map[string]bool, []Warning) {
 	if migrationsTable == "" {
 		migrationsTable = "pgy.migrations"
 	}
@@ -23,7 +25,7 @@ func keptInheritanceChildren(live *Live, desired *schema.Database, migrationsTab
 	candidate := map[string]bool{}
 	for k, lt := range live.Tables {
 		i := strings.IndexByte(k, '.')
-		if lt == nil || lt.IsPartition || k == migrationsTable || i <= 0 || !managed[k[:i]] || InDottedSchema(live, k) || desired.Tables[k] != nil || live.ExtensionMembers["rel:"+k] || desired.External.HasRelation(k) || !live.mayDrop(live.Owners["rel:"+k]) {
+		if lt == nil || lt.IsPartition || used[k] || k == migrationsTable || i <= 0 || !managed[k[:i]] || InDottedSchema(live, k) || desired.Tables[k] != nil || live.ExtensionMembers["rel:"+k] || desired.External.HasRelation(k) || !live.mayDrop(live.Owners["rel:"+k]) {
 			continue
 		}
 		candidate[k] = true
