@@ -144,7 +144,9 @@ func TestExtensionUpdateDiffCommitMigrate(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		db.Close()
-		_, _ = admin.Exec(context.Background(), "drop database if exists "+name+" with (force)")
+		if _, err := admin.Exec(context.Background(), "drop database if exists "+name+" with (force)"); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
 	})
 	if _, err := db.Exec(ctx, `create extension pg_stat_statements version '1.6' schema public`); err != nil {
 		t.Fatal(err)

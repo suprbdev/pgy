@@ -84,12 +84,15 @@ func TestMigrationsTableWithoutCreateOnDatabase(t *testing.T) {
     if err != nil { t.Fatal(err) }
     t.Cleanup(admin.Close)
     const name, role = "pgytest_cli_nocreate", "pgytest_cli_nocreate_owner"
-    drop := func() {
-        admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`) //nolint
-        admin.Exec(context.Background(), `drop role if exists `+role)                     //nolint
+    drop := func() error {
+        _, dbErr := admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`)
+        _, roleErr := admin.Exec(context.Background(), `drop role if exists `+role)
+        return errors.Join(dbErr, roleErr)
     }
-    drop()
-    t.Cleanup(drop)
+    _ = drop()
+    t.Cleanup(func() {
+        if err := drop(); err != nil { t.Errorf("cleanup: %v", err) }
+    })
     for _, stmt := range []string{`create database ` + name, `create role ` + role + ` login password 'pgy'`} {
         if _, err := admin.Exec(ctx, stmt); err != nil { t.Fatalf("%s: %v", stmt, err) }
     }

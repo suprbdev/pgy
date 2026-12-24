@@ -39,7 +39,9 @@ func TestDiffPruneKeepExtensions(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		db.Close()
-		_, _ = admin.Exec(context.Background(), "drop database if exists "+name)
+		if _, err := admin.Exec(context.Background(), "drop database if exists "+name); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
 	})
 	if _, err := db.Exec(ctx, `
 		create schema app;

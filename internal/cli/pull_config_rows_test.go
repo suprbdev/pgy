@@ -34,9 +34,16 @@ func TestPullReportsConfigurationRows(t *testing.T) {
 	}
 	t.Cleanup(admin.Close)
 	const name = "pgytest_cli_pull_config_rows"
-	drop := func() { admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`) } //nolint
-	drop()
-	t.Cleanup(drop)
+	drop := func() error {
+		_, err := admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`)
+		return err
+	}
+	_ = drop()
+	t.Cleanup(func() {
+		if err := drop(); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	if _, err := admin.Exec(ctx, `create database `+name); err != nil {
 		t.Fatal(err)
 	}

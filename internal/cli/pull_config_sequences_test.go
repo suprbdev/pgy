@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"os"
 	"strings"
@@ -33,12 +34,17 @@ func TestPullReportsConfigurationSequences(t *testing.T) {
 	}
 	t.Cleanup(admin.Close)
 	const name, rebuilt = "pgytest_cli_pull_config_seqs", "pgytest_cli_pull_config_seqs_b"
-	drop := func() {
-		admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`)    //nolint
-		admin.Exec(context.Background(), `drop database if exists `+rebuilt+` with (force)`) //nolint
+	drop := func() error {
+		_, nameErr := admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`)
+		_, rebuiltErr := admin.Exec(context.Background(), `drop database if exists `+rebuilt+` with (force)`)
+		return errors.Join(nameErr, rebuiltErr)
 	}
-	drop()
-	t.Cleanup(drop)
+	_ = drop()
+	t.Cleanup(func() {
+		if err := drop(); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	if _, err := admin.Exec(ctx, `create database `+name); err != nil {
 		t.Fatal(err)
 	}
