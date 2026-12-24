@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -57,13 +58,18 @@ func TestMigrateNewSessionFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
-	cleanup := func() {
-		pool.Exec(ctx, `drop table if exists public.pgytest_cli_ns`)                     //nolint
-		pool.Exec(ctx, `delete from pgy.migrations where version between 9301 and 9302`) //nolint
+	t.Cleanup(pool.Close)
+	cleanup := func() error {
+		_, dropErr := pool.Exec(ctx, `drop table if exists public.pgytest_cli_ns`)
+		_, deleteErr := pool.Exec(ctx, `delete from pgy.migrations where version between 9301 and 9302`)
+		return errors.Join(dropErr, deleteErr)
 	}
-	cleanup()
-	t.Cleanup(cleanup)
+	_ = cleanup()
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
 		"9301_a.sql": "-- pgy:new-session\n" +

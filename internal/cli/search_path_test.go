@@ -32,11 +32,18 @@ func TestMigrateDatabaseSearchPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close()
+	t.Cleanup(admin.Close)
 	const name = "pgytest_cli_search_path"
-	drop := func() { admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`) } //nolint
-	drop()
-	t.Cleanup(drop)
+	drop := func() error {
+		_, err := admin.Exec(context.Background(), `drop database if exists `+name+` with (force)`)
+		return err
+	}
+	_ = drop()
+	t.Cleanup(func() {
+		if err := drop(); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	if _, err := admin.Exec(ctx, `create database `+name); err != nil {
 		t.Fatal(err)
 	}
