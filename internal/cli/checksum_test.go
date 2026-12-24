@@ -68,11 +68,16 @@ func migrationSandbox(t *testing.T, sch string) (*pgxpool.Pool, func(buffer stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	drop := func() { pool.Exec(context.Background(), `drop schema if exists `+sch+` cascade`) } //nolint
-	drop()
+	t.Cleanup(pool.Close)
+	drop := func() error {
+		_, err := pool.Exec(context.Background(), `drop schema if exists `+sch+` cascade`)
+		return err
+	}
+	_ = drop()
 	t.Cleanup(func() {
-		drop()
-		pool.Close()
+		if err := drop(); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
 	})
 	dir := t.TempDir()
 	cfg := &GlobalConfig{DSN: dsn, BufferPath: filepath.Join(dir, "buffer.sql"), MigrationsDir: filepath.Join(dir, "migrations"),
@@ -99,7 +104,11 @@ func TestCommitAndMigrateCRLFBuffer(t *testing.T) {
 	const sch = "pgytest_cli_crlf"
 	pool, commitAndMigrate := migrationSandbox(t, sch)
 	buffer := "create schema " + sch + "_fn;\n" + strings.Replace(crlfMigration, "pgytest_cli_crlf()", sch+"_fn.f()", 1)
-	t.Cleanup(func() { pool.Exec(context.Background(), `drop schema if exists `+sch+`_fn cascade`) }) //nolint
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), `drop schema if exists `+sch+`_fn cascade`); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	if err := commitAndMigrate(buffer); err != nil {
 		t.Fatalf("a migration with CR LF line endings must apply: %v", err)
 	}

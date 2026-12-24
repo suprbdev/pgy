@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,12 +26,18 @@ func singleTransactionSandbox(t *testing.T, cfg GlobalConfig) (*pgxpool.Pool, st
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanup := func() {
-		pool.Exec(ctx, `drop table if exists public.pgytest_st_a, public.pgytest_st_b`) //nolint
-		pool.Exec(ctx, `delete from pgy.migrations where version between 9401 and 9409`) //nolint
+	t.Cleanup(pool.Close)
+	cleanup := func() error {
+		_, dropErr := pool.Exec(ctx, `drop table if exists public.pgytest_st_a, public.pgytest_st_b`)
+		_, deleteErr := pool.Exec(ctx, `delete from pgy.migrations where version between 9401 and 9409`)
+		return errors.Join(dropErr, deleteErr)
 	}
-	cleanup()
-	t.Cleanup(func() { cleanup(); pool.Close() })
+	_ = cleanup()
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	dir := t.TempDir()
 	cfg.DSN, cfg.MigrationsDir, cfg.Quiet = dsn, dir, true
 	run := func(args ...string) error {

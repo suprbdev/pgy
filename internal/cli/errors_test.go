@@ -28,7 +28,11 @@ func TestErrorDetail(t *testing.T) {
 func TestMigrateErrorCarriesDetailAndHint(t *testing.T) {
 	const sch = "pgytest_cli_errdetail"
 	pool, commitAndMigrate := migrationSandbox(t, sch)
-	t.Cleanup(func() { pool.Exec(context.Background(), `drop schema if exists `+sch+`_obj cascade`) }) //nolint
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), `drop schema if exists `+sch+`_obj cascade`); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	err := commitAndMigrate("create schema " + sch + "_obj;\ncreate table " + sch + "_obj.t (id int);\n" +
 		"create view " + sch + "_obj.v as select id from " + sch + "_obj.t;\ndrop table " + sch + "_obj.t;\n")
 	if err == nil {
