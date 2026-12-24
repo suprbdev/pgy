@@ -105,6 +105,11 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     declaredBy := lastDeclaring(ordered, files)
     referencedBy := diff.ReferencedByDrops(live, full)
     renamed := diff.AfterRenames(live, full)
+    var laterDrops []string
+    if len(ordered) > 1 && opts.Unsafe && hasRows(full) {
+        whole := diff.PlanWith(live, full, opts)
+        laterDrops = slices.Concat(whole.Drops, whole.EarlyDrops)
+    }
 
     upTo := func(include func(string) bool, prev *schema.Database, last bool) (*schema.Database, map[string]bool) {
         cur := merge(include)
@@ -171,6 +176,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
                 if at <= i && !settled[rel] && !waiting[rel] { now[rel], settled[rel] = true, true }
             }
             stepOpts.Settled = func(rel string) bool { return now[rel] }
+            stepOpts.LaterDrops = laterDrops
             stepOpts.LaterRows = func(rel string) bool {
                 for _, r := range referencedBy[rel] {
                     if !settled[r] { return true }
@@ -182,7 +188,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
         p := diff.PlanWith(before, cur, stepOpts)
         p.Warnings = append(pending, diff.KeepExisting(p.Warnings, live, full)...)
         pending = nil
-        dropped = append(dropped, p.Drops...)
+        dropped = slices.Concat(dropped, p.EarlyDrops, p.Drops)
         ran = append(ran, statements(p)...)
         if hasStatements(p) {
             creates := func(m Group) bool {
@@ -212,6 +218,14 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
         }
     }
     return steps, nil
+}
+
+// hasRows reports whether a table of d declares data rows.
+func hasRows(d *schema.Database) bool {
+    for _, t := range d.Tables {
+        if t != nil && t.Data != nil && len(t.Data.Rows) > 0 { return true }
+    }
+    return false
 }
 
 // lastDeclaring returns, for each table and view the files of groups declare,
