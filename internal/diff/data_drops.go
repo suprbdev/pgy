@@ -18,7 +18,8 @@ var dataWriteRe = regexp.MustCompile(`^(insert into|update)(?: only)? ` + lockFQ
 //
 //   - the drops of the constraints and unique indexes of the tables written,
 //     and of the foreign keys that reference them. They leave plan.Drops for
-//     plan.EarlyDrops;
+//     plan.EarlyDrops. Those that would go with a dropped column, and have no
+//     drop of their own in the plan, get one;
 //   - DROP NOT NULL on the columns to be dropped that an inserted row gets no
 //     value for, after the drop of a primary key such a column is part of,
 //     which goes with the column anyway.
@@ -51,13 +52,18 @@ func dropBeforeRows(plan *PlanDiff, live *Live, desired *schema.Database, writes
 	for _, s := range plan.Alters[at:] {
 		readded[s] = true
 	}
+	ran := map[string]bool{}
+	for _, s := range slices.Concat(plan.Prelude, plan.Creates, plan.Alters[:at]) {
+		ran[s] = true
+	}
 	var early, moved []string
-	for _, s := range constraintDropsFor(live, written) {
+	for _, d := range constraintDropsFor(live, written) {
+		s := d.stmt
 		switch {
 		case readded[s]:
 			early = append(early, s)
 			plan.Alters = slices.DeleteFunc(plan.Alters, func(a string) bool { return a == s })
-		case pending[s]:
+		case pending[s], !ran[s] && slices.ContainsFunc(d.columns, func(cn string) bool { return columnGoes(live, desired, d.table, cn, pending) }):
 			early, moved = append(early, s), append(moved, s)
 		}
 	}
@@ -100,13 +106,49 @@ func dropBeforeRows(plan *PlanDiff, live *Live, desired *schema.Database, writes
 	plan.EarlyDrops = append(plan.EarlyDrops, moved...)
 }
 
+// constraintDrop is a statement that drops a constraint or unique index of a
+// table.
+type constraintDrop struct {
+	stmt, table string
+	// columns are the columns of the table that take it with them when they
+	// are dropped. There are none for a partition's or child's copy, which
+	// goes with its parent's, nor for the replica identity, without which
+	// PostgreSQL rejects updates of a published table.
+	columns []string
+}
+
+// columnGoes reports whether one of the statements in pending drops column cn
+// of live table fq, or drops the column of the parent it is inherited from,
+// unless desired takes fq from that parent.
+func columnGoes(live *Live, desired *schema.Database, fq, cn string, pending map[string]bool) bool {
+	if pending[(&columnDrop{table: fq, column: cn}).statement()] {
+		return true
+	}
+	lt := live.Tables[fq]
+	if lt == nil || lt.Columns[cn] == nil || !lt.Columns[cn].InheritedOnly {
+		return false
+	}
+	return slices.ContainsFunc(tableParents(live, fq), func(p string) bool {
+		return !leavesParent(desired.Tables[fq], p) && columnGoes(live, desired, p, cn, pending)
+	})
+}
+
+// leavesParent reports whether dt is declared as a partition or inheritance
+// child of other tables than parent.
+func leavesParent(dt *schema.Table, parent string) bool {
+	if dt == nil {
+		return false
+	}
+	return dt.PartitionOf != "" && qualifyName(dt.PartitionOf) != parent || dt.Inherits != nil && indexOf(dt.Inherits, parent) < 0
+}
+
 // constraintDropsFor returns the statements that would drop the live
 // constraints and unique indexes a row written to one of the tables in
 // written may violate: those of the table, of its partitions and of the
 // tables it is a partition or child of, and the foreign keys that reference
 // it. Foreign keys come first, since they may need one of the others.
 // Primary keys are left out.
-func constraintDropsFor(live *Live, written map[string]bool) []string {
+func constraintDropsFor(live *Live, written map[string]bool) []constraintDrop {
 	checked := map[string]bool{}
 	var below func(fq string)
 	below = func(fq string) {
@@ -123,7 +165,7 @@ func constraintDropsFor(live *Live, written map[string]bool) []string {
 			refs = append(refs, regexp.MustCompile(`REFERENCES `+relationPattern(p)+`\(`))
 		}
 	}
-	var fks, others []string
+	var fks, others []constraintDrop
 	for _, fq := range sortedKeys(live.Tables) {
 		lt := live.Tables[fq]
 		if lt == nil {
@@ -132,13 +174,17 @@ func constraintDropsFor(live *Live, written map[string]bool) []string {
 		for _, name := range sortedKeys(lt.ConstraintDefs) {
 			def := strings.TrimSpace(lt.ConstraintDefs[name])
 			kind := strings.ToUpper(def)
+			d := constraintDrop{stmt: dropConstraintStmt(fq, name), table: fq}
+			if !lt.ConstraintInherited[name] && lt.ReplicaIdentity != "index "+name {
+				d.columns = lt.ConstraintColumns[name]
+			}
 			switch {
 			case strings.HasPrefix(kind, "FOREIGN KEY"):
 				if checked[fq] || slices.ContainsFunc(refs, func(re *regexp.Regexp) bool { return re.MatchString(def) }) {
-					fks = append(fks, dropConstraintStmt(fq, name))
+					fks = append(fks, d)
 				}
 			case checked[fq] && !strings.HasPrefix(kind, "PRIMARY KEY") && !strings.HasPrefix(kind, "NOT NULL"):
-				others = append(others, dropConstraintStmt(fq, name))
+				others = append(others, d)
 			}
 		}
 		if !checked[fq] {
@@ -146,7 +192,11 @@ func constraintDropsFor(live *Live, written map[string]bool) []string {
 		}
 		for _, name := range sortedKeys(lt.IndexDefs) {
 			if li := lt.IndexDefs[name]; li != nil && li.Unique && !li.Constraint {
-				others = append(others, fmt.Sprintf("drop index %s;", pqIdent(schemaPrefixOf(fq)+name)))
+				d := constraintDrop{stmt: fmt.Sprintf("drop index %s;", pqIdent(schemaPrefixOf(fq)+name)), table: fq}
+				if !li.Inherited && lt.ReplicaIdentity != "index "+name {
+					d.columns = li.Columns
+				}
+				others = append(others, d)
 			}
 		}
 	}

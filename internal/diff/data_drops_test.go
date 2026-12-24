@@ -42,6 +42,48 @@ alter table "public"."item" drop column "colour";
 	}
 }
 
+func TestDataRowsComeAfterWhatGoesWithADroppedColumn(t *testing.T) {
+	live, desired := itemWithLiveColour()
+	lt := live.Tables["public.item"]
+	lt.Columns["colour"].Nullable = true
+	lt.Constraints["coloured"], lt.ConstraintDefs["coloured"] = true, "CHECK ((colour IS NOT NULL))"
+	lt.ConstraintColumns["coloured"], lt.ConstraintColumns["short"] = []string{"colour"}, []string{"id"}
+	want := `alter table "public"."item" drop constraint "coloured";
+insert into "public"."item" ("id") values ('table');
+alter table "public"."item" drop column "colour";
+`
+	if got := Render(PlanWith(live, desired, Options{Unsafe: true})); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	want = `insert into "public"."item" ("id") values ('table');
+`
+	if got := Render(PlanWith(live, desired, Options{})); got != want {
+		t.Errorf("without --unsafe, got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestRenamesFollowTheColumnsOfConstraintsAndIndexes(t *testing.T) {
+	live, desired := itemWithLiveColour()
+	lt := live.Tables["public.item"]
+	lt.Constraints["coloured"], lt.ConstraintDefs["coloured"] = true, "CHECK ((colour IS NOT NULL))"
+	lt.ConstraintColumns["coloured"] = []string{"colour"}
+	lt.Indexes["item_colour"], lt.IndexDefs["item_colour"] = true, &LiveIndex{Unique: true, Method: "btree", Keys: []string{"colour"}, Columns: []string{"colour"}}
+	dt := desired.Tables["public.item"]
+	dt.Columns["shade"] = &schema.Column{Type: "text", RenamedFrom: "colour"}
+	dt.Constraints = []*schema.Constraint{{Name: "shaded", RenamedFrom: "coloured", Type: "check", Expression: "shade is not null"}}
+	renamed := AfterRenames(live, desired).Tables["public.item"]
+	want := []string{"shade"}
+	if got := renamed.ConstraintColumns["shaded"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("ConstraintColumns = %v, want %v for shaded", renamed.ConstraintColumns, want)
+	}
+	if got := renamed.IndexDefs["item_colour"].Columns; !reflect.DeepEqual(got, want) {
+		t.Errorf("index columns = %q, want %q", got, want)
+	}
+	if got := lt.ConstraintColumns["coloured"]; !reflect.DeepEqual(got, []string{"colour"}) {
+		t.Errorf("the live table was changed: %q", got)
+	}
+}
+
 func TestDropsStayLastWithoutDataWrites(t *testing.T) {
 	live, desired := itemWithLiveColour()
 	live.TableData["public.item"].Missing = nil
