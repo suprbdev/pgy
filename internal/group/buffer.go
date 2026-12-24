@@ -8,6 +8,12 @@ import (
 
 const marker = "-- pgy:group"
 
+const (
+    suffixExtensionUpdates = "extension_updates"
+    suffixEnumValues       = "enum_values"
+    suffixConcurrent       = "concurrent"
+)
+
 type Section struct {
     Name string
     SQL  string
@@ -34,16 +40,26 @@ func Render(steps []Step) string {
     }
     for _, s := range steps {
         if !hasStatements(s.Plan) { continue }
-        if u := diff.RenderExtensionUpdates(s.Plan); u != "" { section(suffixed(s.Name, "extension_updates"), u) }
-        if p := diff.RenderPrelude(s.Plan); p != "" { section(suffixed(s.Name, "enum_values"), p) }
+        if u := diff.RenderExtensionUpdates(s.Plan); u != "" { section(suffixed(s.Name, suffixExtensionUpdates), u) }
+        if p := diff.RenderPrelude(s.Plan); p != "" { section(suffixed(s.Name, suffixEnumValues), p) }
         if sql := diff.RenderMain(s.Plan); sql != "" || len(s.Plan.Concurrent)+len(s.Plan.Prelude)+len(s.Plan.ExtensionUpdates) == 0 { section(s.Name, sql) }
-        if c := diff.RenderConcurrent(s.Plan); c != "" {
-            name := "concurrent"
-            if s.Name != "" { name = s.Name + "_concurrent" }
-            section(name, c)
-        }
+        if c := diff.RenderConcurrent(s.Plan); c != "" { section(suffixed(s.Name, suffixConcurrent), c) }
     }
     return b.String()
+}
+
+// SplitName splits the name of a section into the names of the files or
+// directories it joins and the suffix Render gave it, "" when it has none.
+func SplitName(name string) (members []string, suffix string) {
+    for _, s := range []string{suffixExtensionUpdates, suffixEnumValues, suffixConcurrent} {
+        if name == s { return nil, s }
+        if stem, ok := strings.CutSuffix(name, "_"+s); ok {
+            name, suffix = stem, s
+            break
+        }
+    }
+    if name == "" { return nil, suffix }
+    return strings.Split(name, "+"), suffix
 }
 
 func Parse(sql string) []Section {

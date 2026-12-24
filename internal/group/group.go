@@ -4,6 +4,7 @@ import (
     "fmt"
     "path"
     "path/filepath"
+    "slices"
     "sort"
     "strings"
 
@@ -19,6 +20,8 @@ const (
 type Group struct {
     Name  string
     Files []string
+    // members holds the groups that a joined group was made from.
+    members []Group
 }
 
 type Step struct {
@@ -101,22 +104,15 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     referencedBy := diff.ReferencedByDrops(live, full)
     renamed := diff.AfterRenames(live, full)
 
-    steps := []Step{}
-    included := map[string]bool{}
-    var prev *schema.Database
-    var pending []diff.Warning
-    var dropped []string
-    settled := map[string]bool{}
-    for i, g := range ordered {
-        for _, f := range g.Files { included[f] = true }
-        cur := merge(func(p string) bool { return included[p] })
+    upTo := func(include func(string) bool, prev *schema.Database, last bool) (*schema.Database, map[string]bool) {
+        cur := merge(include)
         cur.Extensions = full.Extensions
         cur.Roles = full.Roles
         cur.DefaultPrivileges = full.DefaultPrivileges
         cur.DatabaseSettings = full.DatabaseSettings
         cur.Languages, cur.ForeignDataWrappers = full.Languages, full.ForeignDataWrappers
         cur.EventTriggers, cur.Publications = nil, nil
-        if i == len(ordered)-1 { cur.EventTriggers, cur.Publications = full.EventTriggers, full.Publications }
+        if last { cur.EventTriggers, cur.Publications = full.EventTriggers, full.Publications }
         waiting := (&availability{ix: ix, cur: cur, live: live, renamed: renamed}).deferUnready()
         if prev != nil {
             for k, vw := range cur.Views {
@@ -152,8 +148,19 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
                 }
             }
         }
+        return cur, waiting
+    }
 
+    steps := []Step{}
+    included := map[string]bool{}
+    var prev *schema.Database
+    var pending []diff.Warning
+    var dropped []string
+    settled := map[string]bool{}
+    for i, g := range ordered {
+        for _, f := range g.Files { included[f] = true }
         last := i == len(ordered)-1
+        cur, waiting := upTo(func(p string) bool { return included[p] }, prev, last)
         stepOpts := opts
         if !last {
             now := map[string]bool{}
@@ -168,12 +175,26 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
                 return false
             }
         }
-        p := diff.PlanWith(diff.Simulate(live, prev, dropped...), cur, stepOpts)
+        before := diff.Simulate(live, prev, dropped...)
+        p := diff.PlanWith(before, cur, stepOpts)
         p.Warnings = append(pending, diff.KeepExisting(p.Warnings, live, full)...)
         pending = nil
         dropped = append(dropped, p.Drops...)
         if hasStatements(p) {
-            steps = append(steps, Step{Name: g.Name, Plan: p})
+            creates := func(m Group) bool {
+                for _, f := range m.Files {
+                    for fq := range files[f].Tables {
+                        t := cur.Tables[fq]
+                        if t != nil && !t.AttributeOnly() && before.Tables[fq] == nil && !opts.External.HasRelation(fq) { return true }
+                    }
+                }
+                return false
+            }
+            name := contributors(g, p, creates, func(left map[string]bool) *diff.PlanDiff {
+                without, _ := upTo(func(p string) bool { return included[p] && !left[p] }, prev, last)
+                return diff.PlanWith(before, without, stepOpts)
+            })
+            steps = append(steps, Step{Name: name, Plan: p})
         } else {
             pending = p.Warnings
         }
@@ -460,7 +481,68 @@ func mergeGroups(groups []Group, members []int) Group {
         names = append(names, groups[m].Name)
         files = append(files, groups[m].Files...)
     }
-    return Group{Name: strings.Join(names, "+"), Files: files}
+    joined := Group{Name: strings.Join(names, "+"), Files: files}
+    for _, m := range members { joined.members = append(joined.members, groups[m]) }
+    return joined
+}
+
+// maxContributorPlans bounds the plans contributors makes for one step, whose
+// number grows with the members that statements come from.
+const maxContributorPlans = 64
+
+// contributors returns the name for the step of g with plan p: for a joined
+// group, the names of the members its statements come from. Those are the
+// members creates accepts, which declare a table the step creates, and those
+// whose files p loses a statement without. planWithout plans the step without
+// the files it is given. When no statement comes from a member, such as the
+// drop of an object no file declares, or finding the members takes more than
+// maxContributorPlans plans, it returns the name of g.
+func contributors(g Group, p *diff.PlanDiff, creates func(Group) bool, planWithout func(files map[string]bool) *diff.PlanDiff) string {
+    from := make([]bool, len(g.members))
+    var unclear []int
+    for i, m := range g.members {
+        if from[i] = creates(m); !from[i] { unclear = append(unclear, i) }
+    }
+    plans := 0
+    var visit func(members []int)
+    visit = func(members []int) {
+        if len(members) == 0 { return }
+        if plans++; plans > maxContributorPlans { return }
+        left := map[string]bool{}
+        for _, i := range members {
+            for _, f := range g.members[i].Files { left[f] = true }
+        }
+        if !losesStatement(p, planWithout(left)) { return }
+        if len(members) == 1 {
+            from[members[0]] = true
+            return
+        }
+        half := len(members) / 2
+        visit(members[:half])
+        visit(members[half:])
+    }
+    visit(unclear)
+    if plans > maxContributorPlans { return g.Name }
+    var names []string
+    for i, m := range g.members {
+        if from[i] { names = append(names, m.Name) }
+    }
+    if len(names) == 0 { return g.Name }
+    return strings.Join(names, "+")
+}
+
+// losesStatement reports whether p has a statement that without lacks.
+func losesStatement(p, without *diff.PlanDiff) bool {
+    kept := map[string]bool{}
+    for _, stmt := range statements(without) { kept[stmt] = true }
+    for _, stmt := range statements(p) {
+        if !kept[stmt] { return true }
+    }
+    return false
+}
+
+func statements(p *diff.PlanDiff) []string {
+    return slices.Concat(p.ExtensionUpdates, p.Prelude, p.Creates, p.Alters, p.Drops, p.Concurrent)
 }
 
 // hasStatements reports whether p has any SQL to run. A step without any
