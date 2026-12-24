@@ -20,6 +20,14 @@ type ExtensionDependent struct {
 	// RemovedBy holds the statements that remove the object or what it is
 	// part of, each without its semicolon and dropping a single object.
 	RemovedBy []string
+	// kind is what the object is, as pg_identify_object_as_address names it.
+	kind string
+	// relation is the "schema.name" of the table or view the object is part
+	// of, or "".
+	relation string
+	// name is the object's name in relation, or the "schema.name" of an
+	// index or a statistics object.
+	name string
 }
 
 // maxListedDependents is how many dependents a warning about a kept
@@ -311,7 +319,7 @@ type dependentAddress struct {
 // newExtensionDependent returns the dependent at address a, which
 // PostgreSQL describes as description.
 func newExtensionDependent(a dependentAddress, description string) ExtensionDependent {
-	d := ExtensionDependent{Description: description}
+	d := ExtensionDependent{Description: description, kind: a.kind}
 	add := func(format string, args ...any) {
 		d.RemovedBy = append(d.RemovedBy, fmt.Sprintf(format, args...))
 	}
@@ -325,6 +333,10 @@ func newExtensionDependent(a dependentAddress, description string) ExtensionDepe
 	part := ""
 	if len(a.names) == 3 {
 		part = quoteIdent(a.names[2])
+		d.relation, d.name = owner, a.names[2]
+	}
+	if a.table != "" {
+		d.relation, d.name = a.table, owner
 	}
 	switch a.kind {
 	case "table", "foreign table", "view", "materialized view", "view column", "materialized view column":

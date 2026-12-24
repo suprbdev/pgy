@@ -155,6 +155,12 @@ type Live struct{
     // definitions use the column, which PostgreSQL won't let ALTER COLUMN ...
     // TYPE change under them.
     ColumnDependents map[string][]ColumnDependent
+    // DropDependents: the statement, without its semicolon, that drops an
+    // object pruning may drop -> the objects that use it or its row type,
+    // which that DROP without CASCADE refuses to leave behind. Those of
+    // routines are in LiveFunction.Dependents. nil until
+    // IntrospectExtensions loads it for a plan that prunes.
+    DropDependents map[string][]ExtensionDependent
     // RoleMemberOptions: member role -> parent role -> the membership's
     // options, combined over grantors.
     RoleMemberOptions map[string]map[string]*LiveMembership
@@ -3821,7 +3827,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     }
     if opts.Unsafe && opts.Prune {
         early, late, pruneWarnings := planPrune(live, desired, opts.MigrationsTable, plan.Drops, nil)
-        plan.Drops = append(append(append(early, plan.Drops...), late...), lateDataDeletes...)
+        plan.Drops = append(orderDrops(live, append(append(early, plan.Drops...), late...)), lateDataDeletes...)
         if len(lateDataDeletes) > 0 && dataDefersEvents(live, desired) { plan.Drops = append(plan.Drops, "set constraints all immediate;") }
         plan.Warnings = append(plan.Warnings, pruneWarnings...)
         _, inheritWarnings := keptInheritanceChildren(live, desired, opts.MigrationsTable)

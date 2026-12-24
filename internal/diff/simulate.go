@@ -1026,6 +1026,7 @@ func cloneLive(l *Live) *Live {
         FunctionPublicExec: cloneSet(l.FunctionPublicExec),
         RelComments:        cloneMap(l.RelComments, nil),
         ColumnDependents:   l.ColumnDependents,
+        DropDependents:     l.DropDependents,
         FunctionComments:   cloneMap(l.FunctionComments, nil),
         TypeComments:       cloneMap(l.TypeComments, nil),
         SchemaComments:     cloneMap(l.SchemaComments, nil),
