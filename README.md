@@ -304,7 +304,7 @@ The advisory lock is held as usual, `--until` and `--limit` choose the pending m
 
 ## Grouped migrations
 
-When prototyping you often wipe `migrations/` and regenerate everything, which normally gives one huge initial migration. `pgy diff --split` writes the buffer as a series of groups instead, one per schema file (`--split=file`, the default) or per directory (`--split=dir`). `pgy commit` then turns each group into its own migration. Group names come from the file paths relative to their common directory, so `schemas/modules/core/user.yml` becomes `0001_modules_core_user.sql`, or `0001_init_modules_core_user.sql` with `pgy commit init`.
+When prototyping you often wipe `migrations/` and regenerate everything, which normally gives one huge initial migration. `pgy diff --split` writes the buffer as a series of groups instead, one per schema file (`--split=file`, the default) or per directory (`--split=dir`). `pgy commit` then turns each group into its own migration. Group names come from the file paths relative to their common directory, so `schemas/modules/core/user.yml` becomes `0001_modules_core_user.sql`, or `0001_init_modules_core_user.sql` with `pgy commit init`. A file name that would be too long is shortened: a group that joins many files keeps the first ones and a count, like `0001_init_a_b_and_14_more.sql`.
 
 ```sh
 pgy diff --from-empty --split      # one group per YAML file
@@ -313,7 +313,7 @@ pgy commit init                    # 0001_init_core_user.sql, 0002_init_core_org
 ```
 
 - Each group is diffed against the state the previous groups leave behind. A file that only adds columns to another file's table, like the link files in `examples/links/`, becomes an `alter table ... add column` with its foreign keys and indexes, in its own migration.
-- Groups keep the order of `--schemas`, or the discovery order, unless a dependency forces otherwise. A group always comes after the groups it depends on, and groups whose dependencies form a cycle are merged into one migration named `a+b`. Dependencies come from:
+- Groups keep the order of `--schemas`, or the discovery order, unless a dependency forces otherwise. A group always comes after the groups it depends on, and groups whose dependencies form a cycle are merged into one group. It is named after the files (or directories) its statements come from, such as `a+b`, which becomes `0001_a_b.sql`. Dependencies come from:
   - `dependsOn`, `partitionOf`, `inherits` and sequence `ownedBy`
   - types used by columns, attributes, domains and function arguments or results
   - functions used by aggregates and range types

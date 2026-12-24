@@ -1,6 +1,7 @@
 package group
 
 import (
+    "fmt"
     "os"
     "path/filepath"
     "reflect"
@@ -280,6 +281,64 @@ schema public:
     steps := planFiles(t, nil, paths, ModeFile, false)
     if got := stepNames(steps); !reflect.DeepEqual(got, []string{"a+b", "c"}) { t.Fatalf("got %v", got) }
     assertEmittedOnce(t, steps)
+}
+
+func TestPlanNamesJoinedGroupAfterChangedFiles(t *testing.T) {
+    table := func(name, other, extra string) string {
+        return "schema public:\n  type " + name + "_state:\n    type: enum\n    labels: [open, closed]\n  table " + name + ":\n    columns:\n      id: {type: bigint, primaryKey: true}\n      state: {type: public." + other + "_state}\n" + extra
+    }
+    ring := map[string]string{"a.yml": table("a", "b", ""), "b.yml": table("b", "c", ""), "c.yml": table("c", "d", ""), "d.yml": table("d", "a", "")}
+    _, p := writeSchemas(t, ring)
+    paths := p("a.yml", "b.yml", "c.yml", "d.yml")
+    if got := stepNames(planFiles(t, nil, paths, ModeFile, false)); !reflect.DeepEqual(got, []string{"a+b+c+d"}) { t.Fatalf("got %v", got) }
+    before, err := schema.LoadAndMerge(paths)
+    if err != nil { t.Fatal(err) }
+
+    note := "      note: {type: text}\n"
+    cases := []struct {
+        name   string
+        change map[string]string
+        want   string
+    }{
+        {"one file", map[string]string{"c.yml": table("c", "d", note)}, "c"},
+        {"two files", map[string]string{"a.yml": table("a", "b", note), "d.yml": table("d", "a", note)}, "a+d"},
+        {"column of another file's table", map[string]string{"b.yml": table("b", "c", "  table d:\n    columns:\n"+note)}, "b"},
+        {"enum label", map[string]string{"b.yml": strings.Replace(table("b", "c", ""), "closed", "closed, late", 1)}, "b"},
+    }
+    for _, c := range cases {
+        t.Run(c.name, func(t *testing.T) {
+            files := map[string]string{}
+            for name, body := range ring { files[name] = body }
+            for name, body := range c.change { files[name] = body }
+            _, p := writeSchemas(t, files)
+            live := diff.Simulate(&diff.Live{}, before)
+            steps := planFiles(t, live, p("a.yml", "b.yml", "c.yml", "d.yml"), ModeFile, false)
+            if got := stepNames(steps); !reflect.DeepEqual(got, []string{c.want}) { t.Fatalf("got %v want %s\n%s", got, c.want, Render(steps)) }
+        })
+    }
+}
+
+func TestContributorsStopsAfterMaxPlans(t *testing.T) {
+    g := Group{Name: "all"}
+    p := &diff.PlanDiff{}
+    for i := 0; i < 1000; i++ {
+        f := fmt.Sprintf("f%d", i)
+        g.members = append(g.members, Group{Name: f, Files: []string{f}})
+        p.Alters = append(p.Alters, f)
+    }
+    calls := 0
+    without := func(files map[string]bool) *diff.PlanDiff {
+        calls++
+        out := &diff.PlanDiff{}
+        for _, stmt := range p.Alters {
+            if !files[stmt] { out.Alters = append(out.Alters, stmt) }
+        }
+        return out
+    }
+    none := func(Group) bool { return false }
+    if got := contributors(g, p, none, without); got != "all" || calls != maxContributorPlans { t.Errorf("got %s after %d plans", got, calls) }
+    p.Alters = []string{"f3", "f700"}
+    if got := contributors(g, p, none, without); got != "f3+f700" { t.Errorf("got %s", got) }
 }
 
 func TestPlanDefersTriggerAndPolicyUntilFunctionExists(t *testing.T) {

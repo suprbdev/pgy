@@ -2,6 +2,7 @@ package cli
 
 import (
     "context"
+    "fmt"
     "os"
     "time"
     "path/filepath"
@@ -72,6 +73,44 @@ func TestCommitGroupedBufferWithoutName(t *testing.T) {
     dir, err := runCommit(t, "-- pgy:group users\nselect 1;\n")
     if err != nil { t.Fatal(err) }
     if _, err := os.Stat(filepath.Join(dir, "0002_users.sql")); err != nil { t.Fatal(err) }
+}
+
+func TestMigrationSlug(t *testing.T) {
+    ring := make([]string, 16)
+    for i := range ring { ring[i] = fmt.Sprintf("customer_table_%02d", i) }
+    joined := strings.Join(ring, "+")
+    long := strings.Repeat("x", 300)
+    first := "first_customer_table_00_customer_table_01_customer_table_02_customer_table_03_customer_table_04"
+    cases := []struct{ name, section, want string }{
+        {"init", "core/user", "init_core_user"},
+        {"init", "a+b_enum_values", "init_a_b_enum_values"},
+        {"upd", "enum_values", "upd_enum_values"},
+        {"", "", ""},
+        {"first", joined, first + "_customer_table_05_and_10_more"},
+        {"first", joined + "_enum_values", first + "_and_11_more_enum_values"},
+        {"first", joined + "_concurrent", first + "_and_11_more_concurrent"},
+        {"first", joined + "_extension_updates", first + "_and_11_more_extension_updates"},
+        {long, "", long[:maxSlug]},
+        {long, "concurrent", long[:maxSlug-len("_concurrent")] + "_concurrent"},
+        {"", long + "+b_concurrent", long[:maxSlug-len("_and_1_more_concurrent")] + "_and_1_more_concurrent"},
+        {"first", long + "_concurrent", "first_" + long[:maxSlug-len("first__concurrent")] + "_concurrent"},
+    }
+    for _, c := range cases {
+        got := migrationSlug(c.name, c.section)
+        if got != c.want { t.Errorf("migrationSlug(%q, %q)\n got %s\nwant %s", c.name, c.section, got, c.want) }
+        if len(got) > maxSlug { t.Errorf("migrationSlug(%q, %q) has %d bytes", c.name, c.section, len(got)) }
+    }
+}
+
+func TestCommitShortensLongNames(t *testing.T) {
+    ring := make([]string, 16)
+    for i := range ring { ring[i] = fmt.Sprintf("customer_table_%02d", i) }
+    joined := strings.Join(ring, "+")
+    dir, err := runCommit(t, "-- pgy:group "+joined+"_enum_values\nselect 1;\n\n-- pgy:group "+joined+"\nselect 2;\n", "first")
+    if err != nil { t.Fatal(err) }
+    files, err := readMigrationFiles(dir)
+    if err != nil { t.Fatal(err) }
+    if len(files) != 3 || !strings.HasSuffix(files[1], "_more_enum_values.sql") || !strings.HasSuffix(files[2], "_more.sql") { t.Fatalf("got %v", files) }
 }
 
 func TestCommitGroupedBufferAllEmpty(t *testing.T) {

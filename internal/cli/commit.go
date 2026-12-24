@@ -54,7 +54,7 @@ func cmdCommit() *cobra.Command {
             created := time.Now().UTC()
             written := make([]string, 0, len(parts))
             for i, part := range parts {
-                filename, err := writeMigration(cfg.MigrationsDir, next+i, slugify(name+" "+part.Name), []byte(part.SQL), created)
+                filename, err := writeMigration(cfg.MigrationsDir, next+i, migrationSlug(name, part.Name), []byte(part.SQL), created)
                 if err != nil {
                     for _, f := range written { _ = os.Remove(f) }
                     return err
@@ -70,6 +70,31 @@ func cmdCommit() *cobra.Command {
     }
     c.Flags().BoolVar(&allowEmpty, "allow-empty", false, "Commit even if buffer is empty")
     return c
+}
+
+// maxSlug is the longest slug a migration's file name gets. With the number
+// and the extension the name stays within 143 bytes, the lowest limit of the
+// file systems in common use (eCryptfs; most others allow 255).
+const maxSlug = 128
+
+// migrationSlug returns the slug for the migration of the buffer section
+// called section, committed as name. One longer than maxSlug keeps the first
+// files the section joins, the number of the others and the section's suffix,
+// which tells the migrations of one group apart.
+func migrationSlug(name, section string) string {
+    slug := slugify(name + " " + section)
+    if len(slug) <= maxSlug { return slug }
+    members, suffix := group.SplitName(section)
+    for n := len(members) - 1; n > 0; n-- {
+        slug = slugify(fmt.Sprintf("%s %s and %d more %s", name, strings.Join(members[:n], " "), len(members)-n, suffix))
+        if len(slug) <= maxSlug { return slug }
+    }
+    tail := slugify(suffix)
+    if len(members) > 1 { tail = slugify(fmt.Sprintf("and %d more %s", len(members)-1, suffix)) }
+    if tail != "" { tail = "_" + tail }
+    head := slugify(name + " " + strings.Join(members[:min(1, len(members))], " "))
+    if room := maxSlug - len(tail); len(head) > room { head = strings.TrimRight(head[:room], "_") }
+    return head + tail
 }
 
 func writeMigration(dir string, num int, slug string, body []byte, created time.Time) (string, error) {
