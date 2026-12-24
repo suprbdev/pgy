@@ -3046,6 +3046,10 @@ type PlanDiff struct{
     Creates []string
     Alters  []string
     Drops   []string
+    // EarlyDrops lists the statements in Alters that drop an undeclared
+    // constraint or index before the data rows it may reject are written
+    // (see dropBeforeRows), which Drops then leaves out.
+    EarlyDrops []string
     // Concurrent holds statements that cannot run inside a transaction
     // (CREATE / DROP INDEX CONCURRENTLY). They belong in a separate
     // no-transaction migration that runs after the rest of the plan.
@@ -3865,6 +3869,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     plan.Creates = append(append(viewDrops, partitionDetaches...), plan.Creates...)
     leaveOutNotOwned(plan, desired, base, renamed)
     leaveOutUnadministrable(plan, desired, base)
+    dropBeforeRows(plan, live, desired, dataWrites, opts)
     if !keepsBodyChecks(plan, routineCreates) { plan.Creates = uncheckedRoutineCreates(plan.Creates, routineCreates) }
     plan.Warnings = append(plan.Warnings, versionWarnings(live, desired)...)
     plan.Warnings = append(plan.Warnings, lockWarnings(live, desired, plan)...)

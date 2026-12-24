@@ -705,6 +705,9 @@ func withoutMoveEchoes(plan *PlanDiff, live *Live, desired *schema.Database, opt
         }
     }
     if left > 0 { return plan }
+    for _, s := range plan.EarlyDrops {
+        if kept[s] { out.EarlyDrops = append(out.EarlyDrops, s) }
+    }
     messages := map[string]int{}
     for _, w := range before.Warnings { messages[w.Message]++ }
     for _, w := range plan.Warnings {

@@ -63,6 +63,11 @@ type Options struct {
     // since a table or foreign key a later step drops may still reference
     // them (see ReferencedByDrops).
     LaterRows func(relation string) bool
+    // LaterDrops, with Settled, holds the drops of the plan of the whole
+    // schema, some of which only a later step makes. The step makes sure
+    // that what they remove doesn't reject the data rows it writes (see
+    // dropBeforeRows).
+    LaterDrops []string
     // Earlier holds the statements of the earlier steps of a plan split by
     // schema file. What they change no longer keeps Prune from dropping an
     // object it used in the snapshot.
