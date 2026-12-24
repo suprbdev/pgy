@@ -1075,6 +1075,7 @@ func cloneLiveTable(t *LiveTable) *LiveTable {
     })
     c.Constraints = cloneSet(t.Constraints)
     c.ConstraintDefs = cloneMap(t.ConstraintDefs, nil)
+    c.ConstraintColumns = cloneMap(t.ConstraintColumns, nil)
     c.Indexes = cloneSet(t.Indexes)
     if t.IndexOpclasses != nil {
         c.IndexOpclasses = cloneMap(t.IndexOpclasses, func(v []LiveIndexOpclass) []LiveIndexOpclass {

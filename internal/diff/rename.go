@@ -582,6 +582,7 @@ func (r *renamer) renameConstraint(fq string, lt *LiveTable, from, to string) {
     r.stmts = append(r.stmts, fmt.Sprintf("alter table %s rename constraint %s to %s;", pqIdent(fq), quoteIdent(old), quoteIdent(name)))
     moveKey(lt.Constraints, old, name)
     moveKey(lt.ConstraintDefs, old, name)
+    moveKey(lt.ConstraintColumns, old, name)
     moveKey(lt.ConstraintComments, old, name)
     moveKey(lt.ConstraintInherited, old, name)
     r.renamePart(fq, "constraint", old, name)
@@ -610,10 +611,18 @@ func (r *renamer) rewriteColumnRefs(fq string, lt *LiveTable, old, new string) {
         }
         lt.ConstraintDefs[n] = rw(def)
     }
+    names := func(in []string) []string {
+        out := slices.Clone(in)
+        for i, s := range out {
+            if s == old { out[i] = new }
+        }
+        return out
+    }
+    for n, columns := range lt.ConstraintColumns { lt.ConstraintColumns[n] = names(columns) }
     for n, li := range lt.IndexDefs {
         if li == nil { continue }
         cp := *li
-        cp.Keys, cp.Include, cp.Predicate = list(li.Keys), list(li.Include), rw(li.Predicate)
+        cp.Keys, cp.Include, cp.Predicate, cp.Columns = list(li.Keys), list(li.Include), rw(li.Predicate), names(li.Columns)
         lt.IndexDefs[n] = &cp
     }
     for n, def := range lt.Triggers { lt.Triggers[n] = rw(def) }

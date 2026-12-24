@@ -513,6 +513,9 @@ type LiveTable struct{
     // ConstraintDefs: constraint name -> pg_get_constraintdef() output,
     // for detecting redefined constraints (drop+add, gated behind --unsafe)
     ConstraintDefs map[string]string
+    // ConstraintColumns: constraint name -> the columns of the table that
+    // take the constraint with them when they are dropped
+    ConstraintColumns map[string][]string
     Indexes     map[string]bool // index name -> exists
     // IndexOpclasses: index name -> per-key-column operator class, in column
     // order, for detecting opclass changes (drop+recreate, gated behind
@@ -566,6 +569,7 @@ func newLiveTable() *LiveTable {
         Columns:            map[string]*LiveColumn{},
         Constraints:        map[string]bool{},
         ConstraintDefs:     map[string]string{},
+        ConstraintColumns:  map[string][]string{},
         Indexes:            map[string]bool{},
         IndexOpclasses:     map[string][]LiveIndexOpclass{},
         IndexDefs:          map[string]*LiveIndex{},
@@ -666,6 +670,7 @@ type LiveIndex struct {
     NullsFirst       []bool
     Include          []string
     Predicate        string
+    Columns          []string          // the table columns that take the index with them when they are dropped; none for a constraint's index
     NullsNotDistinct bool
     Options          map[string]string // reloptions: lower-cased name -> value
     OptionOrder      []string          // the names in Options in catalog order
@@ -758,6 +763,7 @@ type LiveColumn struct{
     // (PostgreSQL 18+), so children don't get it.
     NotNullNoInherit bool
     Inherited   bool   // the column comes from a parent table (attinhcount > 0); the parent owns its definition
+    InheritedOnly bool // the column comes from one parent table and nothing else, so it goes when the parent drops it
     CollationSchema string // schema of Collation when it is not in pg_catalog
     TypeStorage string     // the column type's default storage
     Compression string // pglz | lz4 | "" (default)
@@ -1018,7 +1024,7 @@ func introspectOnce(ctx context.Context, pool *pgxpool.Pool, setup []string) (*L
                nullif(coalesce(a.attstattarget::int, -1), -1),
                case when cn.nspname <> 'pg_catalog' then cn.nspname else '' end,
                case ty.typstorage when 'p' then 'plain' when 'e' then 'external' when 'm' then 'main' else 'extended' end,
-               a.attinhcount > 0,
+               a.attinhcount > 0, a.attinhcount = 1 and not a.attislocal,
                coalesce(a.attoptions, '{}'::text[]),
                coalesce(a.attfdwoptions, '{}'::text[]),
                coalesce(nn.conname, ''), coalesce(nn.convalidated, true), coalesce(nn.connoinherit, false)
@@ -1043,15 +1049,15 @@ func introspectOnce(ctx context.Context, pool *pgxpool.Pool, setup []string) (*L
             var generated, collation, compression, storage string
             var statTarget *int
             var collSchema, typeStorage string
-            var inherited bool
+            var inherited, inheritedOnly bool
             var attoptions, fdwoptions []string
             var notNullName string
             var notNullValid, notNullNoInherit bool
-            if err := rows.Scan(&schemaName, &tableName, &colName, &dataType, &nullable, &def, &identity, &generated, &collation, &compression, &storage, &statTarget, &collSchema, &typeStorage, &inherited, &attoptions, &fdwoptions, &notNullName, &notNullValid, &notNullNoInherit); err != nil { return err }
+            if err := rows.Scan(&schemaName, &tableName, &colName, &dataType, &nullable, &def, &identity, &generated, &collation, &compression, &storage, &statTarget, &collSchema, &typeStorage, &inherited, &inheritedOnly, &attoptions, &fdwoptions, &notNullName, &notNullValid, &notNullNoInherit); err != nil { return err }
             key := fmt.Sprintf("%s.%s", schemaName, tableName)
             t := l.Tables[key]
             if t == nil { t = newLiveTable(); l.Tables[key] = t }
-            lc := &LiveColumn{Type: dataType, Nullable: nullable, Default: def, Identity: identity, Collation: collation, Compression: compression, Storage: storage, TypeStorage: typeStorage, StatisticsTarget: statTarget, CollationSchema: collSchema, Inherited: inherited, NotNullName: notNullName, NotNullNoInherit: notNullNoInherit}
+            lc := &LiveColumn{Type: dataType, Nullable: nullable, Default: def, Identity: identity, Collation: collation, Compression: compression, Storage: storage, TypeStorage: typeStorage, StatisticsTarget: statTarget, CollationSchema: collSchema, Inherited: inherited, InheritedOnly: inheritedOnly, NotNullName: notNullName, NotNullNoInherit: notNullNoInherit}
             if !notNullValid { lc.NotNullNotValid = notNullName }
             if generated != "" { lc.Generated, lc.Default, lc.Virtual = def, "", generated == "v" }
             if len(attoptions) > 0 { lc.Options = parseProconfig(attoptions) }
@@ -1067,7 +1073,11 @@ func introspectOnce(ctx context.Context, pool *pgxpool.Pool, setup []string) (*L
     // available (and NOT NULL pseudo-constraints are excluded).
     conQ := `
         select n.nspname, c.relname, con.conname, con.contype::text,
-               pg_get_constraintdef(con.oid), con.conparentid <> 0 or con.coninhcount > 0
+               pg_get_constraintdef(con.oid), con.conparentid <> 0 or con.coninhcount > 0,
+               array(select a.attname::text from pg_depend d
+                     join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+                     where d.classid = 'pg_constraint'::regclass and d.objid = con.oid and d.deptype = 'a'
+                     and d.refclassid = 'pg_class'::regclass and d.refobjid = con.conrelid and a.attnum > 0)
         from pg_constraint con
         join pg_class c on c.oid = con.conrelid
         join pg_namespace n on n.oid = c.relnamespace
@@ -1079,13 +1089,15 @@ func introspectOnce(ctx context.Context, pool *pgxpool.Pool, setup []string) (*L
         for conRows.Next() {
             var schemaName, tableName, conName, conType, conDef string
             var inherited bool
-            if err := conRows.Scan(&schemaName, &tableName, &conName, &conType, &conDef, &inherited); err != nil {
+            var columns []string
+            if err := conRows.Scan(&schemaName, &tableName, &conName, &conType, &conDef, &inherited, &columns); err != nil {
                 return err
             }
             key := fmt.Sprintf("%s.%s", schemaName, tableName)
             if t := l.Tables[key]; t != nil {
                 t.Constraints[conName] = true
                 t.ConstraintDefs[conName] = conDef
+                t.ConstraintColumns[conName] = columns
                 if inherited { t.ConstraintInherited[conName] = true }
                 if conType == "p" {
                     t.HasPK = true
@@ -1185,7 +1197,11 @@ func introspectOnce(ctx context.Context, pool *pgxpool.Pool, setup []string) (*L
                x.indisclustered,
                not x.indisvalid,
                coalesce(ts.spcname::text, ''),
-               coalesce(pn.nspname || '.' || pi.relname, '')
+               coalesce(pn.nspname || '.' || pi.relname, ''),
+               array(select a.attname::text from pg_depend d
+                     join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+                     where d.classid = 'pg_class'::regclass and d.objid = x.indexrelid and d.deptype = 'a'
+                     and d.refclassid = 'pg_class'::regclass and d.refobjid = x.indrelid and a.attnum > 0)
         from pg_index x
         join pg_class i on i.oid = x.indexrelid
         left join pg_tablespace ts on ts.oid = i.reltablespace
@@ -1203,14 +1219,15 @@ func introspectOnce(ctx context.Context, pool *pgxpool.Pool, setup []string) (*L
             var schemaName, tableName, idxName, method, predicate, tablespace, parent string
             var unique, nullsNotDistinct, constraint, inherited, clustered, invalid bool
             var nKey int16
-            var cols, reloptions []string
+            var cols, reloptions, columns []string
             var indoption []int16
-            if err := idefRows.Scan(&schemaName, &tableName, &idxName, &unique, &method, &nKey, &cols, &indoption, &predicate, &nullsNotDistinct, &reloptions, &constraint, &inherited, &clustered, &invalid, &tablespace, &parent); err != nil {
+            if err := idefRows.Scan(&schemaName, &tableName, &idxName, &unique, &method, &nKey, &cols, &indoption, &predicate, &nullsNotDistinct, &reloptions, &constraint, &inherited, &clustered, &invalid, &tablespace, &parent, &columns); err != nil {
                 return err
             }
             t := l.indexedRelation(fmt.Sprintf("%s.%s", schemaName, tableName))
             if t == nil || int(nKey) > len(cols) || int(nKey) > len(indoption) { continue }
             li := &LiveIndex{Unique: unique, Method: method, Keys: cols[:nKey], Include: cols[nKey:], Predicate: predicate, NullsNotDistinct: nullsNotDistinct, Options: parseProconfig(reloptions), OptionOrder: proconfigNames(reloptions), Constraint: constraint, Inherited: inherited, Parent: parent, Invalid: invalid, Tablespace: tablespace}
+            if !constraint { li.Columns = columns }
             for _, opt := range indoption[:nKey] {
                 li.Descending = append(li.Descending, opt&1 != 0)
                 li.NullsFirst = append(li.NullsFirst, opt&2 != 0)
@@ -3046,9 +3063,9 @@ type PlanDiff struct{
     Creates []string
     Alters  []string
     Drops   []string
-    // EarlyDrops lists the statements in Alters that drop an undeclared
-    // constraint or index before the data rows it may reject are written
-    // (see dropBeforeRows), which Drops then leaves out.
+    // EarlyDrops lists the statements in Alters that drop a constraint or
+    // index before the data rows it may reject are written (see
+    // dropBeforeRows), which Drops then leaves out.
     EarlyDrops []string
     // Concurrent holds statements that cannot run inside a transaction
     // (CREATE / DROP INDEX CONCURRENTLY). They belong in a separate

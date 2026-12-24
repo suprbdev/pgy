@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,7 +27,10 @@ func TestIntegrationDataRowsRejectedByWhatThePlanDrops(t *testing.T) {
         - {id: table, size: 2}
 `
 	const other = "schema public:\n  table other:\n    columns:\n      id: {type: int, primaryKey: true}\n"
-	prune := diff.Options{Unsafe: true, Prune: true}
+	partitioned := strings.Replace(item, "    data:", "    partitionBy: {type: list, columns: [id]}\n    data:", 1) +
+		"  table item_chair:\n    partitionOf: item\n    forValues: {in: [chair]}\n" +
+		"  table item_rest:\n    partitionOf: item\n    default: true\n"
+	prune, noPrune := diff.Options{Unsafe: true, Prune: true}, diff.Options{Unsafe: true}
 	for _, c := range []struct {
 		name, live string
 		files      []string
@@ -39,7 +43,7 @@ func TestIntegrationDataRowsRejectedByWhatThePlanDrops(t *testing.T) {
 		{"not null without prune", `
 			create table item (id text primary key, size int not null, colour text not null);
 			insert into item values ('chair', 1, 'red')`,
-			[]string{item, other}, diff.Options{Unsafe: true}},
+			[]string{item, other}, noPrune},
 		{"column a pruned view uses", `
 			create table item (id text primary key, size int not null, colour text not null);
 			insert into item values ('chair', 1, 'red');
@@ -89,14 +93,71 @@ func TestIntegrationDataRowsRejectedByWhatThePlanDrops(t *testing.T) {
 			insert into item values ('chair', 1)`,
 			[]string{strings.Replace(item, "    data:", "    foreignKeys:\n      item_size: {columns: [size], references: {table: other, columns: [id]}}\n    data:", 1),
 				other + "    data:\n      rows: [{id: 1}, {id: 2}]\n"}, prune},
+		{"check on the dropped column without prune", `
+			create table item (id text primary key, size int not null, colour text, constraint coloured check (colour is not null));
+			insert into item values ('chair', 1, 'red')`,
+			[]string{item, other}, noPrune},
+		{"check on a quoted column and one that stays", `
+			create table item (id text primary key, size int not null, "Old Colour" text, constraint coloured check ("Old Colour" is not null and size > 0));
+			insert into item values ('chair', 1, 'red')`,
+			[]string{item, other}, noPrune},
+		{"changed check that no longer uses the dropped column", `
+			create table item (id text primary key, size int not null, colour text, constraint coloured check (colour is not null));
+			insert into item values ('chair', 1, 'red')`,
+			[]string{strings.Replace(item, "    data:", "    constraints:\n      coloured: {type: check, expression: size > 0}\n    data:", 1), other}, noPrune},
+		{"unique constraint with a dropped column", `
+			create table item (id text primary key, size int not null, colour text, constraint coloured unique nulls not distinct (colour));
+			insert into item values ('chair', 1, null)`,
+			[]string{item, other}, noPrune},
+		{"unique constraint that includes a dropped column", `
+			create table item (id text primary key, size int, colour text, constraint coloured unique nulls not distinct (size) include (colour));
+			insert into item values ('chair', 2, 'red')`,
+			[]string{item, other}, noPrune},
+		{"unique index on a dropped column", `
+			create table item (id text primary key, size int not null, colour text default 'Red');
+			create unique index item_colour on item ((lower(colour)));
+			insert into item values ('chair', 1)`,
+			[]string{item, other}, noPrune},
+		{"exclusion constraint on a dropped column", `
+			create table item (id text primary key, size int not null, colour text default 'red', constraint coloured exclude (colour with =));
+			insert into item values ('chair', 1)`,
+			[]string{item, other}, noPrune},
+		{"foreign key with a dropped column", `
+			create table other (id int primary key, colour text, unique (id, colour));
+			create table item (id text primary key, size int, colour text, constraint coloured foreign key (size, colour) references other (id, colour) match full);
+			insert into other values (1, 'red');
+			insert into item values ('chair', 1, 'red')`,
+			[]string{item, strings.Replace(other, "id: {type: int, primaryKey: true}", "id: {type: int, primaryKey: true}\n      colour: {type: text}", 1)}, noPrune},
+		{"foreign key from a dropped column to a row an update changes", `
+			create table item (id text primary key, size int not null constraint item_size unique);
+			create table other (id int primary key, item_size int constraint other_size references item (size));
+			insert into item values ('chair', 3);
+			insert into other values (1, 3)`,
+			[]string{item, other}, noPrune},
+		{"replica identity on a dropped column", `
+			create table item (id text primary key, size int not null, colour text not null constraint coloured unique);
+			alter table item replica identity using index coloured;
+			create publication items for table item;
+			insert into item values ('chair', 3, 'red'), ('table', 2, 'blue')`,
+			[]string{item, other}, noPrune},
+		{"partition's check on a dropped column", `
+			create table item (id text primary key, size int not null, colour text) partition by list (id);
+			create table item_chair partition of item for values in ('chair');
+			create table item_rest partition of item (constraint coloured check (colour is not null)) default;
+			insert into item values ('chair', 1, 'red')`,
+			[]string{partitioned, other}, noPrune},
+		{"partitioned table's check on a dropped column", `
+			create table item (id text primary key, size int not null, colour text, constraint coloured check (colour is not null)) partition by list (id);
+			create table item_chair partition of item for values in ('chair');
+			create table item_rest partition of item default;
+			insert into item values ('chair', 1, 'red')`,
+			[]string{partitioned, other}, noPrune},
 		{"partitioned", `
 			create table item (id text primary key, size int not null, colour text not null) partition by list (id);
 			create table item_chair partition of item for values in ('chair');
 			create table item_rest partition of item (constraint small check (size < 2)) default;
 			insert into item values ('chair', 1, 'red')`,
-			[]string{strings.Replace(item, "    data:", "    partitionBy: {type: list, columns: [id]}\n    data:", 1) +
-				"  table item_chair:\n    partitionOf: item\n    forValues: {in: [chair]}\n" +
-				"  table item_rest:\n    partitionOf: item\n    default: true\n", other}, prune},
+			[]string{partitioned, other}, prune},
 	} {
 		for _, split := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/split=%v", c.name, split), func(t *testing.T) {
@@ -175,5 +236,106 @@ func TestIntegrationDataRowsRejectedByWhatThePlanDrops(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestIntegrationDataRowsKeepWhatNoDroppedColumnTakesAlong(t *testing.T) {
+	const files = `schema public:
+  table item:
+    columns:
+      id: {type: text, primaryKey: true}
+      size: {type: int}
+    data:
+      rows: [{id: chair, size: 1}, {id: table, size: 2}]
+  table old:
+    columns:
+      id: {type: text, nullable: true}
+  table own:
+    inherits: [old]
+    columns:
+      size: {type: int}
+    data:
+      key: [size]
+      rows: [{size: 1}, {size: 2}]
+  table loose:
+    inherits: []
+    columns:
+      size: {type: int, primaryKey: true}
+    data:
+      rows: [{size: 1}, {size: 2}]
+  table parted:
+    partitionBy: {type: list, columns: [id]}
+    columns:
+      id: {type: text}
+      size: {type: int}
+  table others:
+    partitionBy: {type: list, columns: [id]}
+    columns:
+      id: {type: text}
+      size: {type: int}
+      colour: {type: text, nullable: true}
+  table moved:
+    partitionOf: others
+    forValues: {in: [a]}
+    data:
+      key: [size]
+      rows: [{id: a, size: 1}, {id: a, size: 2}]
+`
+	ctx := context.Background()
+	pool := freshDatabase(t, connect(t), "pgytest_data_drops")
+	if _, err := pool.Exec(ctx, `
+		create table item (id text primary key, size int, colour text,
+			constraint named check (id <> 'colour'),
+			constraint whole check (item is distinct from null),
+			constraint sized unique (size),
+			constraint coloured check (colour is null or size > 0));
+		create unique index item_upper on item ((upper(id)));
+		insert into item values ('chair', 1, 'red');
+		create table old (id text, colour text);
+		create table own (size int unique, colour text, constraint own_coloured check (colour is null)) inherits (old);
+		insert into own (id, size) values ('a', 1);
+		create table loose (size int primary key, constraint loose_coloured check (colour is null)) inherits (old);
+		create table parted (id text, size int, colour text) partition by list (id);
+		create table others (id text, size int, colour text) partition by list (id);
+		create table moved partition of parted (size unique, constraint moved_coloured check (colour is null)) for values in ('a')`); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "schema.yml")
+	if err := os.WriteFile(path, []byte(files), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	full, err := schema.LoadAndMerge([]string{path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := diff.Options{Unsafe: true}
+	live, err := diff.Introspect(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := diff.IntrospectDataWith(ctx, pool, live, full, opts); err != nil {
+		t.Fatal(err)
+	}
+	p := diff.PlanWith(live, full, opts)
+	stmts := diff.Render(p)
+	for _, want := range []string{
+		`alter table "public"."loose" no inherit "public"."old";`,
+		`alter table "public"."parted" detach partition "public"."moved";`,
+		`alter table "public"."old" drop column "colour";`,
+		`alter table "public"."parted" drop column "colour";`,
+	} {
+		if !strings.Contains(stmts, want) {
+			t.Errorf("missing %s in:\n%s", want, stmts)
+		}
+	}
+	if want := []string{`alter table "public"."item" drop constraint "coloured";`}; !slices.Equal(p.EarlyDrops, want) {
+		t.Errorf("EarlyDrops = %q, want %q\n%s", p.EarlyDrops, want, stmts)
+	}
+	if err := db.ApplyInTx(ctx, pool, stmts); err != nil {
+		t.Fatalf("%v\n%s", err, stmts)
+	}
+	var kept string
+	if err := pool.QueryRow(ctx, `select string_agg(conname, ',' order by conname) from pg_constraint where conname in ('loose_coloured', 'moved_coloured', 'named', 'own_coloured', 'sized', 'whole')`).Scan(&kept); err != nil || kept != "loose_coloured,moved_coloured,named,own_coloured,sized,whole" {
+		t.Errorf("kept: %s (%v)", kept, err)
 	}
 }
