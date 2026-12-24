@@ -139,7 +139,8 @@ func referencedByDrops(live *Live, desired *schema.Database) map[string][]string
 // constraints, indexes, views); late holds the drops of objects other
 // objects may still reference until then (tables, routines, sequences,
 // domains, types). Objects of one kind are dropped in a single statement so
-// dependencies among them do not dictate an order. planned holds the drops
+// dependencies among them do not dictate an order; those between kinds that
+// this order does not fit are up to orderDrops. planned holds the drops
 // the rest of the plan makes, which may remove what uses a routine.
 func planPrune(live *Live, desired *schema.Database, migrationsTable string, planned []string, settled func(string) bool) (early, late []string, warnings []Warning) {
     if migrationsTable == "" { migrationsTable = "pgy.migrations" }
@@ -455,10 +456,7 @@ func routinePruneCandidates(live *Live, desired *schema.Database, inScope func(s
     out := []*routineCandidate{}
     collect := func(norm, kind, sig string, dependents *[]ExtensionDependent) {
         if sig == "" || want[norm] || live.ExtensionMembers["proc:"+norm] || !inScope(schema.RoutineName(sig)) { return }
-        name := schema.RoutineName(sig)
-        object := pqIdent(name) + sig[len(name):]
-        if kind == "aggregate" { object = aggregateDropArgs(object) }
-        out = append(out, &routineCandidate{norm: norm, kind: kind, signature: sig, object: object, dependents: dependents})
+        out = append(out, &routineCandidate{norm: norm, kind: kind, signature: sig, object: routineDropObject(kind, sig), dependents: dependents})
     }
     for norm, lf := range live.FunctionDefs {
         if lf == nil || lf.Internal { continue }
@@ -486,6 +484,15 @@ func pruneScope(live *Live, desired *schema.Database) func(string) bool {
         i := strings.IndexByte(key, '.')
         return i > 0 && managed[key[:i]] && !InDottedSchema(live, key)
     }
+}
+
+// routineDropObject returns what DROP names for the routine of the given kind
+// (aggregate, function or procedure) with the live signature sig.
+func routineDropObject(kind, sig string) string {
+    name := schema.RoutineName(sig)
+    object := pqIdent(name) + sig[len(name):]
+    if kind == "aggregate" { return aggregateDropArgs(object) }
+    return object
 }
 
 // aggregateDropArgs turns the empty argument list of a count(*)-style
