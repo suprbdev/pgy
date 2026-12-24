@@ -14,7 +14,7 @@ func TestIntegrationEventTriggers(t *testing.T) {
 	sch := freshSchema(t, pool)
 	ctx := context.Background()
 	name := sch + "_et"
-	t.Cleanup(func() { pool.Exec(context.Background(), fmt.Sprintf("drop event trigger if exists %q", name)) }) //nolint
+	execOnCleanup(t, pool, fmt.Sprintf("drop event trigger if exists %q", name))
 
 	desired := func(tags []string, enabled string) *schema.Database {
 		return &schema.Database{

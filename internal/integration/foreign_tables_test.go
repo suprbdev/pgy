@@ -18,9 +18,7 @@ func foreignServer(t *testing.T, pool *pgxpool.Pool, suffix string) string {
 		t.Skipf("postgres_fdw unavailable: %v", err)
 	}
 	name := "pgytest_srv_" + suffix
-	drop := func() { pool.Exec(context.Background(), `drop server if exists `+name+` cascade`) } //nolint
-	drop()
-	t.Cleanup(drop)
+	dropBeforeAndAfter(t, pool, `drop server if exists `+name+` cascade`)
 	return name
 }
 

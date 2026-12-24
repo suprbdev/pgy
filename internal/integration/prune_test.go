@@ -17,7 +17,7 @@ func TestIntegrationPrune(t *testing.T) {
 	sch := freshSchema(t, pool)
 	other := sch + "_other"
 	ctx := context.Background()
-	t.Cleanup(func() { pool.Exec(context.Background(), fmt.Sprintf("drop schema if exists %q cascade", other)) }) //nolint
+	execOnCleanup(t, pool, fmt.Sprintf("drop schema if exists %q cascade", other))
 	setup := strings.ReplaceAll(`
 create schema "OTHER";
 create table "OTHER".untouched (id int);

@@ -251,9 +251,7 @@ func assertYAMLIdempotent(t *testing.T, cases map[string]string) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() {
-				pool.Exec(context.Background(), "drop table if exists public."+sch+"_t; drop type if exists public."+sch+"_status") //nolint
-			})
+			execOnCleanup(t, pool, "drop table if exists public."+sch+"_t; drop type if exists public."+sch+"_status")
 			plan := diff.Plan(introspect(t, pool, d), d, true)
 			if s, err := applyAsMigrations(ctx, pool, plan); err != nil {
 				t.Fatalf("apply %q: %v", s, err)

@@ -184,9 +184,7 @@ func TestIntegrationPruneKeepsServerWithForeignTablesElsewhere(t *testing.T) {
 	srv := foreignServer(t, pool, "prune_kept")
 	ctx := context.Background()
 	other := "pgytest_unmanaged_foreign"
-	dropOther := func() { pool.Exec(context.Background(), `drop schema if exists `+other+` cascade`) } //nolint
-	dropOther()
-	t.Cleanup(dropOther)
+	dropBeforeAndAfter(t, pool, `drop schema if exists `+other+` cascade`)
 	for _, stmt := range []string{
 		`create schema ` + other,
 		`create server ` + srv + ` foreign data wrapper postgres_fdw`,

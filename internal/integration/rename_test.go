@@ -19,7 +19,7 @@ func TestIntegrationRenames(t *testing.T) {
 	if _, err := pool.Exec(ctx, `drop schema if exists "`+moved+`" cascade`); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pool.Exec(context.Background(), `drop schema if exists "`+moved+`" cascade`) }) //nolint
+	execOnCleanup(t, pool, `drop schema if exists "`+moved+`" cascade`)
 	load := func(y string) *schema.Database {
 		t.Helper()
 		p := filepath.Join(t.TempDir(), "s.yml")

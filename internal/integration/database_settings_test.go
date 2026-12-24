@@ -11,7 +11,7 @@ func TestIntegrationDatabaseSettings(t *testing.T) {
 	ctx := context.Background()
 	db := freshDatabase(t, pool, "pgytest_dbsettings")
 	sch := "app"
-	t.Cleanup(func() { db.Exec(context.Background(), "drop schema if exists app cascade") }) //nolint
+	execOnCleanup(t, db, "drop schema if exists app cascade")
 	y := `
 database:
   set: {statement_timeout: 30s, timezone: Europe/Paris, search_path: "app, public"}
@@ -47,9 +47,7 @@ func TestIntegrationDatabaseRoleSettings(t *testing.T) {
 	if _, err := admin.Exec(ctx, `do $$ begin if not exists (select from pg_roles where rolname = '`+role+`') then create role `+role+`; end if; end $$`); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		admin.Exec(context.Background(), `drop role if exists `+role) //nolint
-	})
+	execOnCleanup(t, admin, `drop role if exists `+role)
 	y := `
 database:
   roles:

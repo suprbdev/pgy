@@ -19,13 +19,7 @@ func TestIntegrationPruneLeavesObjectsOfOtherOwners(t *testing.T) {
 	admin := connect(t)
 	ctx := context.Background()
 	const app, platform = "pgytest_prune_app", "pgytest_prune_platform"
-	dropRoles := func() {
-		for _, role := range []string{app, platform} {
-			admin.Exec(context.Background(), `drop role if exists `+role) //nolint
-		}
-	}
-	dropRoles()
-	t.Cleanup(dropRoles)
+	dropBeforeAndAfter(t, admin, `drop role if exists `+strings.Join([]string{app, platform}, ", "))
 	for _, stmt := range []string{`create role ` + platform + ` superuser nologin`, `create role ` + app + ` login password 'pgy'`} {
 		if _, err := admin.Exec(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)

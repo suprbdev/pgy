@@ -24,7 +24,7 @@ func TestIntegrationPullRolesAsConnectingRole(t *testing.T) {
 	ctx := context.Background()
 	platform, owner := freshRole(t, admin, "platform"), freshRole(t, admin, "owner")
 	made := owner + "_made"
-	t.Cleanup(func() { admin.Exec(context.Background(), fmt.Sprintf("drop role if exists %q", made)) }) //nolint
+	execOnCleanup(t, admin, fmt.Sprintf("drop role if exists %q", made))
 	for _, stmt := range []string{
 		fmt.Sprintf("drop role if exists %q", made),
 		fmt.Sprintf("alter role %q login createrole password 'pgy'", owner),

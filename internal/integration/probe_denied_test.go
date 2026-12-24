@@ -21,15 +21,8 @@ func TestIntegrationProbesDenied(t *testing.T) {
 	admin := connect(t)
 	ctx := context.Background()
 	const role = "pgytest_probe_denied"
-	dropRole := func() {
-		admin.Exec(context.Background(), `drop role if exists `+role) //nolint
-	}
-	dropRole()
-	t.Cleanup(dropRole)
+	dropBeforeAndAfter(t, admin, `drop role if exists `+role)
 	pool := freshDatabase(t, admin, "pgytest_probe_denied")
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), `drop owned by `+role) //nolint
-	})
 	for _, stmt := range []string{
 		`create role ` + role + ` login password 'pgy'`,
 		`create schema hidden`,

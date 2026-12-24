@@ -407,7 +407,7 @@ schema app:
 			if _, err := pool.Exec(ctx, `create table app.shapes (k `+typ+`, label text)`); err != nil {
 				t.Fatal(err)
 			}
-			defer pool.Exec(ctx, `drop table app.shapes`) //nolint:errcheck
+			execOnCleanup(t, pool, `drop table app.shapes`)
 			if msg := dataError(t, pool, d); !strings.Contains(msg, want) {
 				t.Errorf("existing table: expected %q, got %q", want, msg)
 			}
@@ -422,7 +422,7 @@ schema app:
 	} {
 		t.Run(typ, func(t *testing.T) {
 			d := loadYAML(t, "app", strings.NewReplacer("TYPE", typ, "VALUE", value).Replace(base))
-			defer pool.Exec(ctx, `drop table if exists app.shapes`) //nolint:errcheck
+			execOnCleanup(t, pool, `drop table if exists app.shapes`)
 			if msg := dataError(t, pool, d); msg != "" {
 				t.Fatalf("new table: %s", msg)
 			}

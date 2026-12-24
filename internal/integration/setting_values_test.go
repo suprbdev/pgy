@@ -65,9 +65,7 @@ func TestIntegrationDatabaseSettingValues(t *testing.T) {
 	if _, err := admin.Exec(ctx, `do $$ begin if not exists (select from pg_roles where rolname = '`+role+`') then create role `+role+`; end if; end $$`); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		admin.Exec(context.Background(), `drop role if exists `+role) //nolint
-	})
+	execOnCleanup(t, admin, `drop role if exists `+role)
 	convergeYAML(t, db, "app", strings.ReplaceAll(`
 roles:
   ROLE:

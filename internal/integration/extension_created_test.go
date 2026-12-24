@@ -60,7 +60,7 @@ func cronInTestDatabase(t *testing.T, pool *pgxpool.Pool) {
 	if _, err := pool.Exec(ctx, `create extension pg_cron`); err != nil {
 		t.Skipf("pg_cron cannot be created in the test database: %v", err)
 	}
-	t.Cleanup(func() { pool.Exec(context.Background(), `drop extension if exists pg_cron`) }) //nolint:errcheck
+	execOnCleanup(t, pool, `drop extension if exists pg_cron`)
 }
 
 func TestIntegrationExtensionCreatedTablePolicies(t *testing.T) {

@@ -454,6 +454,9 @@ schema app:
 // definitions are compared as text and it is reported as denied, and the
 // other table's are unaffected.
 func TestIntegrationProbeExpressionsUnreadableTable(t *testing.T) {
+	const role = "pgytest_expr_probe_reader"
+	admin := connect(t)
+	execOnCleanup(t, admin, `drop role if exists `+role)
 	pool, d := exprProbeDatabase(t, "pgytest_expr_probe_unreadable", `
 schema app:
   table open:
@@ -466,13 +469,7 @@ schema app:
       ttl: {type: interval, default: "'2 hours'"}
 `)
 	ctx := context.Background()
-	const role = "pgytest_expr_probe_reader"
-	admin := connect(t)
-	dropRole := func() {
-		admin.Exec(context.Background(), `drop role if exists `+role) //nolint
-	}
-	dropRole()
-	t.Cleanup(dropRole)
+	_, _ = admin.Exec(ctx, `drop role if exists `+role)
 	for _, stmt := range []string{
 		`create role ` + role + ` login password 'pgy'`,
 		`grant usage on schema app to ` + role,
@@ -482,9 +479,6 @@ schema app:
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), `drop owned by `+role) //nolint
-	})
 	cfg := pool.Config().Copy()
 	cfg.ConnConfig.User, cfg.ConnConfig.Password = role, "pgy"
 	reader, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -659,6 +653,9 @@ func TestIntegrationProbeExpressionsInSyncOpensNoTransaction(t *testing.T) {
 // work, without the TEMPORARY privilege and in a read-only session: it
 // reports why and the plan is the one the text comparison makes.
 func TestIntegrationProbeExpressionsFallsBack(t *testing.T) {
+	const role = "pgytest_expr_probe_notemp"
+	admin := connect(t)
+	execOnCleanup(t, admin, `drop role if exists `+role)
 	pool, d := exprProbeDatabase(t, "pgytest_expr_probe_fallback", exprProbeBuiltinTypes)
 	ctx := context.Background()
 	textPlan := diff.Plan(introspect(t, pool, d), d, true)
@@ -667,13 +664,7 @@ func TestIntegrationProbeExpressionsFallsBack(t *testing.T) {
 		t.Fatal("the fixture diffs clean as text")
 	}
 
-	const role = "pgytest_expr_probe_notemp"
-	admin := connect(t)
-	dropRole := func() {
-		admin.Exec(context.Background(), `drop role if exists `+role) //nolint
-	}
-	dropRole()
-	t.Cleanup(dropRole)
+	_, _ = admin.Exec(ctx, `drop role if exists `+role)
 	for _, stmt := range []string{
 		`create role ` + role + ` login password 'pgy'`,
 		`revoke temporary on database pgytest_expr_probe_fallback from public`,
@@ -684,9 +675,6 @@ func TestIntegrationProbeExpressionsFallsBack(t *testing.T) {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), `drop owned by `+role) //nolint
-	})
 	noTemp := pool.Config().Copy()
 	noTemp.ConnConfig.User, noTemp.ConnConfig.Password = role, "pgy"
 	readOnly := pool.Config().Copy()
