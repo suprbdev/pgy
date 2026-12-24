@@ -22,13 +22,7 @@ func TestIntegrationRoleAdminStatementsLeftOut(t *testing.T) {
 	admin := connect(t)
 	ctx := context.Background()
 	const creator, plat, super, managed, own, member, old = "pgytest_ra_creator", "pgytest_ra_plat", "pgytest_ra_super", "pgytest_ra_managed", "pgytest_ra_own", "pgytest_ra_member", "pgytest_ra_old"
-	dropRoles := func() {
-		for _, role := range []string{own, plat, super, managed, member, old, creator} {
-			admin.Exec(context.Background(), `drop role if exists `+role) //nolint
-		}
-	}
-	dropRoles()
-	t.Cleanup(dropRoles)
+	dropBeforeAndAfter(t, admin, `drop role if exists `+strings.Join([]string{own, plat, super, managed, member, old, creator}, ", "))
 	var version int
 	if err := admin.QueryRow(ctx, `select current_setting('server_version_num')::int`).Scan(&version); err != nil {
 		t.Fatal(err)

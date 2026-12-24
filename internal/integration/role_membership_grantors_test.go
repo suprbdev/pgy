@@ -27,13 +27,7 @@ func TestIntegrationMembershipOptionsPerGrantor(t *testing.T) {
 	ctx := context.Background()
 	const creator, lead, parent = "pgytest_mg_creator", "pgytest_mg_lead", "pgytest_mg_parent"
 	const member, member2, member3 = "pgytest_mg_member", "pgytest_mg_member2", "pgytest_mg_member3"
-	dropRoles := func() {
-		for _, role := range []string{member, member2, member3, lead, creator, parent} {
-			admin.Exec(context.Background(), `drop role if exists `+role) //nolint
-		}
-	}
-	dropRoles()
-	t.Cleanup(dropRoles)
+	dropBeforeAndAfter(t, admin, `drop role if exists `+strings.Join([]string{member, member2, member3, lead, creator, parent}, ", "))
 	var version int
 	var bootstrap string
 	if err := admin.QueryRow(ctx, `select current_setting('server_version_num')::int, (select rolname::text from pg_roles where oid = 10)`).Scan(&version, &bootstrap); err != nil {

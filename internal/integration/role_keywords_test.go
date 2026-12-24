@@ -1,7 +1,6 @@
 package integration
 
 import (
-	"context"
 	"strings"
 	"testing"
 )
@@ -42,7 +41,7 @@ func TestIntegrationRoleSettings(t *testing.T) {
 	pool := connect(t)
 	sch := freshSchema(t, pool)
 	role := sch + "_settings"
-	t.Cleanup(func() { pool.Exec(context.Background(), `drop role if exists "`+role+`"`) }) //nolint
+	execOnCleanup(t, pool, `drop role if exists "`+role+`"`)
 	y := `
 roles:
   ROLE:

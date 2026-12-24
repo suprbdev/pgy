@@ -34,10 +34,8 @@ func freshDatabase(t *testing.T, admin *pgxpool.Pool, name string) *pgxpool.Pool
 	if err != nil {
 		t.Fatalf("connect %s: %v", name, err)
 	}
-	t.Cleanup(func() {
-		pool.Close()
-		admin.Exec(context.Background(), fmt.Sprintf("drop database if exists %q", name)) //nolint
-	})
+	execOnCleanup(t, admin, fmt.Sprintf("drop database if exists %q", name))
+	t.Cleanup(pool.Close)
 	return pool
 }
 
@@ -77,13 +75,11 @@ func TestIntegrationSplitMatchesSingleMigration(t *testing.T) {
 	}
 
 	before := existingRoles(t, admin)
-	t.Cleanup(func() {
-		for name := range full.Roles {
-			if !before[name] {
-				admin.Exec(context.Background(), fmt.Sprintf("drop role if exists %q", name)) //nolint
-			}
+	for name := range full.Roles {
+		if !before[name] {
+			execOnCleanup(t, admin, fmt.Sprintf("drop role if exists %q", name))
 		}
-	})
+	}
 
 	single := freshDatabase(t, admin, "pgytest_split_single")
 	live, err := diff.Introspect(ctx, single)

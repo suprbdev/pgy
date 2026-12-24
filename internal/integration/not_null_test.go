@@ -85,9 +85,7 @@ func TestIntegrationNotNullName(t *testing.T) {
 	ctx := context.Background()
 	sch := freshSchema(t, pool)
 	server := sch + "_files"
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), `drop server if exists "`+server+`" cascade`) //nolint:errcheck
-	})
+	execOnCleanup(t, pool, `drop server if exists "`+server+`" cascade`)
 	opts := diff.Options{Unsafe: true}
 	const base = `
 extensions:

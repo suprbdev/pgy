@@ -1,7 +1,6 @@
 package integration
 
 import (
-	"context"
 	"os"
 	"regexp"
 	"os/exec"
@@ -41,9 +40,7 @@ func assertUpgradeMatchesFresh(t *testing.T, steps ...string) {
 		convergeYAMLWith(t, pool, upgraded, y, opts)
 	}
 	fresh := upgraded[:len(upgraded)-1] + "9"
-	dropSchema := func() { pool.Exec(context.Background(), `drop schema if exists "`+fresh+`" cascade`) } //nolint
-	dropSchema()
-	t.Cleanup(dropSchema)
+	dropBeforeAndAfter(t, pool, `drop schema if exists "`+fresh+`" cascade`)
 	convergeYAMLWith(t, pool, fresh, steps[len(steps)-1], opts)
 	a := pgDumpSchema(t, upgraded)
 	if a == "" {

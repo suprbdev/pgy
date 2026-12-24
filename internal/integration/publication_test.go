@@ -15,7 +15,7 @@ func TestIntegrationPublications(t *testing.T) {
 	sch := freshSchema(t, pool)
 	ctx := context.Background()
 	name := sch + "_pub"
-	t.Cleanup(func() { pool.Exec(context.Background(), fmt.Sprintf("drop publication if exists %q", name)) }) //nolint
+	execOnCleanup(t, pool, fmt.Sprintf("drop publication if exists %q", name))
 	tables := map[string]*schema.Table{
 		sch + ".a": {Name: "a", Columns: map[string]*schema.Column{"id": {Type: "int", PrimaryKey: true}, "x": {Type: "int"}, "y": {Type: "text"}}},
 		sch + ".b": {Name: "b", Columns: map[string]*schema.Column{"id": {Type: "int", PrimaryKey: true}}},
@@ -67,19 +67,17 @@ publications:
 	if version < 180000 {
 		sch := freshSchema(t, pool)
 		pub := sch + "_gc"
-		t.Cleanup(func() { pool.Exec(context.Background(), fmt.Sprintf("drop publication if exists %q", pub)) }) //nolint
+		execOnCleanup(t, pool, fmt.Sprintf("drop publication if exists %q", pub))
 		sql := convergeYAMLWith(t, pool, sch, y, diff.Options{})
 		if strings.Contains(sql, "publish_generated_columns") {
 			t.Errorf("before PostgreSQL 18 the option must not be emitted:\n%s", sql)
 		}
 		return
 	}
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `do $$ declare r record; begin
-			for r in select pubname from pg_publication where pubname like 'pgytest_testintegrationpublicationgenerated%' loop
-				execute format('drop publication %I', r.pubname);
-			end loop; end $$`)
-	})
+	execOnCleanup(t, pool, `do $$ declare r record; begin
+		for r in select pubname from pg_publication where pubname like 'pgytest_testintegrationpublicationgenerated%' loop
+			execute format('drop publication %I', r.pubname);
+		end loop; end $$`)
 	assertYAMLIdempotent(t, map[string]string{"stored": y})
 }
 
@@ -88,7 +86,7 @@ func TestIntegrationPublicationEmptiedWithOnlyTable(t *testing.T) {
 	sch := freshSchema(t, pool)
 	ctx := context.Background()
 	name := sch + "_only"
-	t.Cleanup(func() { pool.Exec(context.Background(), `drop publication if exists "`+name+`"`) }) //nolint
+	execOnCleanup(t, pool, `drop publication if exists "`+name+`"`)
 	tables := map[string]*schema.Table{
 		sch + ".base": {Name: "base", Columns: map[string]*schema.Column{"id": {Type: "int", PrimaryKey: true}}},
 		sch + ".ext":  {Name: "ext", Columns: map[string]*schema.Column{"extra": {Type: "int", Nullable: true}}, Inherits: []string{sch + ".base"}},

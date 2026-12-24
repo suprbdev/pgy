@@ -33,7 +33,7 @@ func inPlaceTablespace(t *testing.T, admin *pgxpool.Pool, name string) {
 	if err != nil {
 		t.Skipf("cannot create a tablespace: %v", err)
 	}
-	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), `drop tablespace if exists `+name) })
+	execOnCleanup(t, admin, `drop tablespace if exists `+name)
 }
 
 func TestIntegrationTablespaces(t *testing.T) {

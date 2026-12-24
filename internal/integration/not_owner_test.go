@@ -43,13 +43,7 @@ func TestIntegrationNotOwnerStatementsLeftOut(t *testing.T) {
 	admin := connect(t)
 	ctx := context.Background()
 	const app, team, reader = "pgytest_no_app", "pgytest_no_team", "pgytest_no_reader"
-	dropRoles := func() {
-		for _, role := range []string{app, team, reader} {
-			admin.Exec(context.Background(), `drop role if exists `+role) //nolint
-		}
-	}
-	dropRoles()
-	t.Cleanup(dropRoles)
+	dropBeforeAndAfter(t, admin, `drop role if exists `+strings.Join([]string{app, team, reader}, ", "))
 	for _, stmt := range []string{`create role ` + app + ` login password 'pgy'`, `create role ` + team, `create role ` + reader} {
 		if _, err := admin.Exec(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)

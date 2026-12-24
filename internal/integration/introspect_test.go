@@ -30,9 +30,7 @@ func TestIntegrationIntrospectNoPrivileges(t *testing.T) {
 			t.Fatalf("%s: %v", stmt, err)
 		}
 	}
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), fmt.Sprintf(`drop schema if exists %q cascade`, sch+"_hidden")) //nolint
-	})
+	execOnCleanup(t, pool, fmt.Sprintf(`drop schema if exists %q cascade`, sch+"_hidden"))
 
 	u, err := url.Parse(dsn(t))
 	if err != nil {
@@ -67,7 +65,7 @@ func TestIntegrationExtensionSchemaAndVersion(t *testing.T) {
 	if _, err := pool.Exec(ctx, "drop extension if exists ltree"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pool.Exec(context.Background(), "drop extension if exists ltree cascade") }) //nolint
+	execOnCleanup(t, pool, "drop extension if exists ltree cascade")
 
 	plan := func(ext *schema.Extension) *diff.PlanDiff {
 		t.Helper()
@@ -79,9 +77,7 @@ func TestIntegrationExtensionSchemaAndVersion(t *testing.T) {
 	}
 	first := &schema.Extension{Name: "ltree", Schema: sch + "_a", Version: "1.1"}
 	applyPlan(t, pool, plan(first))
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), fmt.Sprintf("drop schema if exists %q, %q cascade", sch+"_a", sch+"_b")) //nolint
-	})
+	execOnCleanup(t, pool, fmt.Sprintf("drop schema if exists %q, %q cascade", sch+"_a", sch+"_b"))
 	if sql := diff.Render(plan(first)); sql != "" {
 		t.Fatalf("expected no changes after create, got:\n%s", sql)
 	}

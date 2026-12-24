@@ -50,6 +50,28 @@ func requireLanguage(t *testing.T, db *pgxpool.Pool, extension string) {
 	}
 }
 
+// execOnCleanup runs each of stmts on pool when the test ends, and fails the
+// test for each one that fails.
+func execOnCleanup(t *testing.T, pool *pgxpool.Pool, stmts ...string) {
+	t.Helper()
+	t.Cleanup(func() {
+		for _, stmt := range stmts {
+			if _, err := pool.Exec(context.Background(), stmt); err != nil {
+				t.Errorf("cleanup: %s: %v", stmt, err)
+			}
+		}
+	})
+}
+
+// dropBeforeAndAfter runs stmt on pool now, to clear what an interrupted run
+// left behind, and again when the test ends. Only the second run fails the
+// test.
+func dropBeforeAndAfter(t *testing.T, pool *pgxpool.Pool, stmt string) {
+	t.Helper()
+	_, _ = pool.Exec(context.Background(), stmt)
+	execOnCleanup(t, pool, stmt)
+}
+
 // freshSchema creates a unique schema for each test and drops it on cleanup.
 func freshSchema(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
@@ -65,9 +87,7 @@ func freshSchema(t *testing.T, pool *pgxpool.Pool) string {
 	if _, err := pool.Exec(ctx, fmt.Sprintf("create schema %q", name)); err != nil {
 		t.Fatalf("create schema: %v", err)
 	}
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), fmt.Sprintf("drop schema if exists %q cascade", name)) //nolint
-	})
+	execOnCleanup(t, pool, fmt.Sprintf("drop schema if exists %q cascade", name))
 	return name
 }
 
@@ -662,11 +682,7 @@ func TestIntegrationCustomSchemaCreated(t *testing.T) {
 	sch := "pgytest_newschema_itest"
 
 	// ensure clean state
-	pool.Exec(ctx, fmt.Sprintf("drop schema if exists %q cascade", sch)) //nolint
-
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), fmt.Sprintf("drop schema if exists %q cascade", sch)) //nolint
-	})
+	dropBeforeAndAfter(t, pool, fmt.Sprintf("drop schema if exists %q cascade", sch))
 
 	desired := &schema.Database{
 		Tables: map[string]*schema.Table{
@@ -1533,11 +1549,7 @@ func freshRole(t *testing.T, pool *pgxpool.Pool, suffix string) string {
 	if _, err := pool.Exec(ctx, fmt.Sprintf("create role %q", name)); err != nil {
 		t.Fatalf("create role: %v", err)
 	}
-	t.Cleanup(func() {
-		ctx := context.Background()
-		pool.Exec(ctx, fmt.Sprintf("drop owned by %q", name)) //nolint
-		pool.Exec(ctx, fmt.Sprintf("drop role if exists %q", name)) //nolint
-	})
+	execOnCleanup(t, pool, fmt.Sprintf("drop owned by %q", name), fmt.Sprintf("drop role if exists %q", name))
 	return name
 }
 
@@ -2657,9 +2669,7 @@ func TestIntegrationQualifiedNextvalDefaultIdempotent(t *testing.T) {
 			"public." + sch + "_seq": {Schema: "public", Name: sch + "_seq"},
 		},
 	}
-	t.Cleanup(func() {
-		pool.Exec(context.Background(), fmt.Sprintf(`drop table if exists public.%q; drop sequence if exists public.%q`, sch+"_t", sch+"_seq")) //nolint
-	})
+	execOnCleanup(t, pool, fmt.Sprintf(`drop table if exists public.%q; drop sequence if exists public.%q`, sch+"_t", sch+"_seq"))
 	live, err := diff.Introspect(ctx, pool)
 	if err != nil {
 		t.Fatal(err)
