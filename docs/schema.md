@@ -1876,7 +1876,7 @@ schema app:
 
 ### Ownership
 
-Schemas (in the `schema <name>:` block or `schemas:` map entry), tables, views, materialized views, sequences, functions, procedures, types and domains accept `owner: <role>`. A differing live owner emits `ALTER ... OWNER TO`, before any grants. Omitted = unmanaged. The sequence of a serial or identity column always has its table's owner and takes no `owner`. `pgy pull --owners` writes the owners that are not the connecting role, and every owner of the kinds a `policy.require_owners` rule lists (see the [README](../README.md#strict-mode)).
+Schemas (in the `schema <name>:` block or `schemas:` map entry), tables, views, materialized views, sequences, functions, procedures, types and domains accept `owner: <role>`. A differing live owner emits `ALTER ... OWNER TO`, before the grants on the object. Omitted = unmanaged. The sequence of a serial or identity column always has its table's owner and takes no `owner`. `pgy pull --owners` writes the owners that are not the connecting role, and every owner of the kinds a `policy.require_owners` rule lists (see the [README](../README.md#strict-mode)).
 
 ```yaml
 schema app:
@@ -1886,6 +1886,8 @@ schema app:
     columns:
       id: {type: bigint}
 ```
+
+Unless a superuser runs the migration, PostgreSQL requires the new owner of an object to have `CREATE` on the object's schema. The plan therefore changes the owner of the schema and makes the schema's grants before it changes the owners of the objects in it, and revokes privileges on the schema after that. With `diff --split`, a group that changes the owner of an object also gets the schema's grants, and the schema's `owner` when it is the same role, even if a later group declares them, and `CREATE` on the schema is revoked once no later group changes an owner there. A role that is to own objects without keeping `CREATE` on their schema needs it while the migration runs, so with a connecting role that is not a superuser, grant it by hand first or list `create` in the schema's grants.
 
 ### Objects of other owners
 

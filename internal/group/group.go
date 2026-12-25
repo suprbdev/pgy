@@ -121,6 +121,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
         cur.EventTriggers, cur.Publications = nil, nil
         if last { cur.EventTriggers, cur.Publications = full.EventTriggers, full.Publications }
         waiting := (&availability{ix: ix, cur: cur, live: live, renamed: renamed}).deferUnready()
+        diff.ShareSchemaGrants(renamed, full, cur)
         if prev != nil {
             for k, vw := range cur.Views {
                 if pv := prev.Views[k]; vw != nil && pv != nil {

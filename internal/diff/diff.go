@@ -3848,8 +3848,12 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     planPolicies(plan, live, desired, unsafe, pendingMembers, settled)
     planPublications(plan, live, desired, opts)
     plan.Drops = append(plan.Drops, columnDrops...)
-    plan.Alters = append(plan.Alters, planOwners(live, desired)...)
-    grantStmts, grantWarnings := planGrantsWarned(live, desired, opts.PublicGrants)
+    owners := planOwners(live, desired)
+    grantChunks, grantWarnings := planGrantChunks(live, desired, opts.PublicGrants)
+    schemaGrants, grantStmts, schemaRevokes := orderGrants(grantChunks, owners, slices.Concat(routinePost, routineUsers.post, viewPost, updatePost, typeChangePost))
+    plan.Alters = append(plan.Alters, planSchemaOwners(live, desired)...)
+    plan.Alters = append(plan.Alters, schemaGrants...)
+    plan.Alters = append(plan.Alters, owners...)
     plan.Alters = append(plan.Alters, grantStmts...)
     plan.Warnings = append(plan.Warnings, grantWarnings...)
     plan.Alters = append(plan.Alters, planComments(live, desired, unsafe, plan.replaced)...)
@@ -3859,6 +3863,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     plan.Alters = append(plan.Alters, viewPost...)
     plan.Alters = append(plan.Alters, updatePost...)
     plan.Alters = append(plan.Alters, typeChangePost...)
+    plan.Alters = append(plan.Alters, schemaRevokes...)
     if len(dataDeletes) > 0 && dataDefersEvents(live, desired) { dataDeletes = append(dataDeletes, "set constraints all immediate;") }
     plan.Drops = append(dataDeletes, plan.Drops...)
     if prune && settled != nil {
@@ -6084,17 +6089,30 @@ func constraintRecreated(lt *LiveTable, name, def string, unsafe bool) bool {
     return unsafe && ok && lt.Constraints[name] && !constraintDefsEqual(def, liveDef)
 }
 
-// planOwners emits ALTER ... OWNER TO for objects whose YAML owner differs
-// from the live owner (or that this plan creates). It runs before grants,
-// since a new owner changes who holds the implicit owner privileges.
+// planSchemaOwners emits ALTER SCHEMA ... OWNER TO for schemas whose YAML
+// owner differs from the live owner (or that this plan creates). It runs
+// before planOwners, since the owner of a schema may own objects in it, and
+// before the grants on schemas, since a new owner changes who holds the
+// implicit owner privileges.
+func planSchemaOwners(live *Live, desired *schema.Database) []string {
+    out := []string{}
+    for _, s := range sortedKeys(desired.SchemaOwners) {
+        want := desired.SchemaOwners[s]
+        if want == "" || live.Owners["schema:"+s] == resolveRole(want, live.CurrentUser) { continue }
+        out = append(out, fmt.Sprintf("alter schema %s owner to %s;", quoteIdent(s), grantRole(want)))
+    }
+    return out
+}
+
+// planOwners emits ALTER ... OWNER TO for objects in schemas whose YAML owner
+// differs from the live owner (or that this plan creates). It runs before the
+// grants on those objects, since a new owner changes who holds the implicit
+// owner privileges, and after the grants on their schemas (see orderGrants).
 func planOwners(live *Live, desired *schema.Database) []string {
     out := []string{}
     owner := func(kind, target, want, liveKey string) {
         if want == "" || live.Owners[liveKey] == resolveRole(want, live.CurrentUser) { return }
         out = append(out, fmt.Sprintf("alter %s %s owner to %s;", kind, target, grantRole(want)))
-    }
-    for _, s := range sortedKeys(desired.SchemaOwners) {
-        owner("schema", quoteIdent(s), desired.SchemaOwners[s], "schema:"+s)
     }
     for _, k := range sortedKeys(desired.Types) {
         if td := desired.Types[k]; td != nil { owner("type", pqIdent(k), td.Owner, "type:"+k) }
@@ -6229,14 +6247,18 @@ func planGrants(live *Live, desired *schema.Database) []string {
 // table-wide grant to per-column grants in one migration must revoke first or
 // the table revoke wipes the column grants issued above it.
 func planGrantsWarned(live *Live, desired *schema.Database, mode PublicGrants) ([]string, []Warning) {
+    chunks, warns := planGrantChunks(live, desired, mode)
+    _, stmts, _ := orderGrants(chunks, nil, nil)
+    return stmts, warns
+}
+
+// planGrantChunks is planGrantsWarned with the statements of each grants
+// block apart, for orderGrants to put in order.
+func planGrantChunks(live *Live, desired *schema.Database, mode PublicGrants) ([]grantChunk, []Warning) {
     liveFuncs := normalizedLiveFunctions(live)
-    revokes := []string{}
-    grants := []string{}
+    var chunks []grantChunk
     var warns []Warning
-    add := func(rv, gr []string) {
-        revokes = append(revokes, rv...)
-        grants = append(grants, gr...)
-    }
+    add := func(rv, gr []string) { chunks = append(chunks, grantChunk{revokes: rv, grants: gr}) }
     addCovering := func(rv, gr []string) {
         warns = append(warns, publicRevokeWarnings(rv, mode, "grants blocks cover PUBLIC on tables, views, sequences, columns, servers and schemas since v0.43.0")...)
         add(rv, gr)
@@ -6299,6 +6321,7 @@ func planGrantsWarned(live *Live, desired *schema.Database, mode PublicGrants) (
         liveG = member("schema:"+s, "", liveG, desiredG)
         target, owner := "schema "+quoteIdent(s), objectOwner(live, "schema:"+s, desired.SchemaOwners[s])
         addFor(desiredG)(ownedGrantDiffBy(target, desiredG, liveG, owner, covers(s != "public", desiredG), by("schema:"+s, "", target, owner, desired.SchemaGrantedBy[s])))
+        chunks[len(chunks)-1].schema = s
     }
 
     tableNames := make([]string, 0, len(desired.Tables))
@@ -6352,7 +6375,7 @@ func planGrantsWarned(live *Live, desired *schema.Database, mode PublicGrants) (
         desiredG := resolveGrantRoles(grantsBlock, live.CurrentUser)
         defaultUsage := !isLive || !live.TypePublicRevoked[k]
         if revokePublic && (grantsBlock == nil || !covers(false, desiredG)) && defaultUsage {
-            revokes = append(revokes, fmt.Sprintf("revoke usage on %s %s from public;", kind, pqIdent(k)))
+            add([]string{fmt.Sprintf("revoke usage on %s %s from public;", kind, pqIdent(k))}, nil)
         }
         if grantsBlock == nil && grantedBy == nil { return }
         liveG := withPublicDefault(live.TypeGrants[k], "usage", defaultUsage)
@@ -6423,7 +6446,7 @@ func planGrantsWarned(live *Live, desired *schema.Database, mode PublicGrants) (
         desiredG := resolveGrantRoles(f.Grants, live.CurrentUser)
         defaultExec := !liveFuncs[norm] || live.FunctionPublicExec[norm]
         if f.RevokePublic && (f.Grants == nil || !covers(false, desiredG)) && defaultExec {
-            revokes = append(revokes, fmt.Sprintf("revoke all on %s from public;", target))
+            add([]string{fmt.Sprintf("revoke all on %s from public;", target)}, nil)
         }
         if f.Grants != nil || f.GrantedBy != nil {
             liveG := withPublicDefault(live.FunctionGrants[norm], "execute", defaultExec)
@@ -6451,7 +6474,7 @@ func planGrantsWarned(live *Live, desired *schema.Database, mode PublicGrants) (
         desiredG := resolveGrantRoles(pr.Grants, live.CurrentUser)
         defaultExec := !live.Procedures[norm] || live.FunctionPublicExec[norm]
         if pr.RevokePublic && (pr.Grants == nil || !covers(false, desiredG)) && defaultExec {
-            revokes = append(revokes, fmt.Sprintf("revoke all on %s from public;", target))
+            add([]string{fmt.Sprintf("revoke all on %s from public;", target)}, nil)
         }
         if pr.Grants != nil || pr.GrantedBy != nil {
             liveG := withPublicDefault(live.FunctionGrants[norm], "execute", defaultExec)
@@ -6476,7 +6499,7 @@ func planGrantsWarned(live *Live, desired *schema.Database, mode PublicGrants) (
         exists := live.AggregateDefs[norm] != nil
         defaultExec := !exists || live.FunctionPublicExec[norm]
         if ag.RevokePublic && (ag.Grants == nil || !covers(false, desiredG)) && defaultExec {
-            revokes = append(revokes, fmt.Sprintf("revoke all on %s from public;", target))
+            add([]string{fmt.Sprintf("revoke all on %s from public;", target)}, nil)
         }
         if ag.Grants != nil || ag.GrantedBy != nil {
             liveG := withPublicDefault(live.FunctionGrants[norm], "execute", defaultExec)
@@ -6490,7 +6513,7 @@ func planGrantsWarned(live *Live, desired *schema.Database, mode PublicGrants) (
             addTo(ownedGrantDiffBy(target, desiredG, liveG, owner, cv, by("proc:"+norm, "", target, owner, ag.GrantedBy)))
         }
     }
-    return append(setRoleRevokesFirst(revokes), grants...), warns
+    return chunks, warns
 }
 
 // aggregateGrantArgs returns the argument types of an aggregate declared
