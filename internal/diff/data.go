@@ -872,28 +872,107 @@ func dataKeyWhere(key []string, equals, types map[string]string, value func(stri
 
 // dataTableOrder returns the tables of desired that declare data, ordered so
 // that a table comes after the data tables its foreign keys reference, or,
-// for a table declared without columns, the tables its dependsOn names.
-func dataTableOrder(desired *schema.Database) []string {
-    out := []string{}
-    state := map[string]int{}
-    var visit func(fq string)
-    visit = func(fq string) {
+// for a table declared without columns, the tables its dependsOn names. In a
+// cycle, the foreign keys that needsOrder rejects give way: such a key is
+// followed only when that does not close a cycle with the others.
+func dataTableOrder(desired *schema.Database, needsOrder func(fq string, fk *schema.ForeignKey) bool) []string {
+    hasData := func(fq string) bool { return desired.Tables[fq] != nil && desired.Tables[fq].Data != nil }
+    tables := []string{}
+    for _, fq := range sortedKeys(desired.Tables) {
+        if hasData(fq) { tables = append(tables, fq) }
+    }
+    type reference struct {
+        table    string
+        followed bool
+    }
+    refs := map[string][]*reference{}
+    for _, fq := range tables {
         dt := desired.Tables[fq]
-        if dt == nil || dt.Data == nil || state[fq] != 0 { return }
-        state[fq] = 1
         for _, fk := range dt.ForeignKeys {
-            if fk != nil { visit(qualifyName(fk.RefTable)) }
+            if fk == nil { continue }
+            if ref := qualifyName(fk.RefTable); hasData(ref) { refs[fq] = append(refs[fq], &reference{ref, needsOrder(fq, fk)}) }
         }
         if attributeOnlyTable(desired.External, fq, dt) {
             for _, dep := range dt.DependsOn {
-                if ref, ok := strings.CutPrefix(strings.TrimSpace(dep), "table "); ok { visit(qualifyName(strings.TrimSpace(ref))) }
+                name, ok := strings.CutPrefix(strings.TrimSpace(dep), "table ")
+                if !ok { continue }
+                if ref := qualifyName(strings.TrimSpace(name)); hasData(ref) { refs[fq] = append(refs[fq], &reference{ref, true}) }
             }
         }
-        state[fq] = 2
+    }
+    reaches := func(from, to string) bool {
+        seen := map[string]bool{from: true}
+        for queue := []string{from}; len(queue) > 0; queue = queue[1:] {
+            if queue[0] == to { return true }
+            for _, r := range refs[queue[0]] {
+                if r.followed && !seen[r.table] {
+                    seen[r.table] = true
+                    queue = append(queue, r.table)
+                }
+            }
+        }
+        return false
+    }
+    for _, fq := range tables {
+        for _, r := range refs[fq] {
+            if !r.followed { r.followed = !reaches(r.table, fq) }
+        }
+    }
+    out := []string{}
+    visited := map[string]bool{}
+    var visit func(fq string)
+    visit = func(fq string) {
+        if visited[fq] { return }
+        visited[fq] = true
+        for _, r := range refs[fq] {
+            if r.followed { visit(r.table) }
+        }
         out = append(out, fq)
     }
-    for _, fq := range sortedKeys(desired.Tables) { visit(fq) }
+    for _, fq := range tables { visit(fq) }
     return out
+}
+
+// writeNeedsOrder reports whether PostgreSQL checks foreign key fk of table
+// fq at once for the data rows a plan writes. The rows go before the foreign
+// keys the plan adds, and after the drop of one that unsafe lets it change.
+func writeNeedsOrder(live *Live, unsafe bool) func(fq string, fk *schema.ForeignKey) bool {
+    return func(fq string, fk *schema.ForeignKey) bool {
+        lt, name := live.Tables[fq], truncateIdent(fk.Name)
+        if lt == nil || !lt.Constraints[name] { return false }
+        def, ok := lt.ConstraintDefs[name]
+        if !ok { return !fk.InitiallyDeferred && !fk.NotEnforced }
+        if strings.Contains(strings.ToUpper(def), "INITIALLY DEFERRED") || liveNotEnforced(def) { return false }
+        return !unsafe || !fk.InitiallyDeferred
+    }
+}
+
+// deleteNeedsOrder reports whether foreign key fk can reject the delete of a
+// referenced row at once. PostgreSQL never defers RESTRICT, and the other
+// actions but NO ACTION and SET DEFAULT leave no reference to reject.
+func deleteNeedsOrder(_ string, fk *schema.ForeignKey) bool {
+    if fk.NotEnforced { return false }
+    switch action, _, _ := strings.Cut(fkAction(fk.OnDelete), " ("); action {
+    case "restrict":
+        return true
+    case "", "set default":
+        return !fk.InitiallyDeferred
+    }
+    return false
+}
+
+// deletesNeedDeferral reports whether the deletes of the tables in deleted,
+// in that order, remove rows that an initially deferred foreign key of a
+// table deleted from later, or of the same table, may still reference.
+func deletesNeedDeferral(desired *schema.Database, deleted []string) bool {
+    for i, fq := range deleted {
+        for _, fk := range desired.Tables[fq].ForeignKeys {
+            if fk == nil || !fk.InitiallyDeferred || fk.NotEnforced { continue }
+            if action := fkAction(fk.OnDelete); action != "" && !strings.HasPrefix(action, "set default") { continue }
+            if at := indexOf(deleted, qualifyName(fk.RefTable)); at >= 0 && at <= i { return true }
+        }
+    }
+    return false
 }
 
 // planData returns the statements that bring the data rows declared in
@@ -912,6 +991,12 @@ func dataTableOrder(desired *schema.Database) []string {
 // is followed by the statement that advances the sequences of its columns
 // past them (see dataSequenceStmt).
 //
+// Where dataDefersEvents reports that the deletes can leave trigger events
+// pending, SET CONSTRAINTS ALL IMMEDIATE follows them. That statement, here
+// or after the writes, holds for the rest of the transaction, so later
+// deletes that rely on an initially deferred foreign key (see
+// deletesNeedDeferral) start with SET CONSTRAINTS ALL DEFERRED.
+//
 // The rows of a table an extension owns, or of a table declared without
 // columns that doesn't exist yet and so is one an extension of the plan
 // creates, are returned in early instead: they go right after the
@@ -920,9 +1005,8 @@ func dataTableOrder(desired *schema.Database) []string {
 // the extension keeps a table of), as pg_dump restores them, so that what
 // the extension adds then finds the declared rows and the sequence past
 // them. Their inserts skip a row whose key the extension added after all.
-func planData(live *Live, desired *schema.Database, prune bool, settled, late func(string) bool) (early, writes, deletes, lateDeletes []string) {
-    order := dataTableOrder(desired)
-    for _, fq := range order {
+func planData(live *Live, desired *schema.Database, unsafe, prune bool, settled, late func(string) bool) (early, writes, deletes, lateDeletes []string) {
+    for _, fq := range dataTableOrder(desired, writeNeedsOrder(live, unsafe)) {
         dt := desired.Tables[fq]
         key := dt.DataKey()
         if len(key) == 0 { continue }
@@ -982,16 +1066,30 @@ func planData(live *Live, desired *schema.Database, prune bool, settled, late fu
         if member { early = append(early, stmts...) } else { writes = append(writes, stmts...) }
     }
     if prune {
-        for i := len(order) - 1; i >= 0; i-- {
-            fq := order[i]
+        order := dataTableOrder(desired, deleteNeedsOrder)
+        slices.Reverse(order)
+        var tables, lateTables []string
+        for _, fq := range order {
             ld := live.TableData[fq]
-            if ld == nil || desired.External.HasRelation(fq) || settled != nil && !settled(fq) { continue }
+            if ld == nil || len(ld.Extra) == 0 || desired.External.HasRelation(fq) || settled != nil && !settled(fq) { continue }
             key := desired.Tables[fq].DataKey()
-            out := &deletes
-            if late != nil && late(fq) { out = &lateDeletes }
+            out, from := &deletes, &tables
+            if late != nil && late(fq) { out, from = &lateDeletes, &lateTables }
+            *from = append(*from, fq)
             for _, ex := range ld.Extra {
                 *out = append(*out, fmt.Sprintf("delete from %s where %s;", dataTarget(fq, partitioned(live, desired.Tables[fq], fq)), dataKeyWhere(key, ld.KeyEquals, ld.KeyTypes, func(k string) string { return quoteString(ex[k]) })))
             }
+        }
+        if dataDefersEvents(live, desired) {
+            immediate := len(writes) > 0
+            settle := func(stmts, tables []string) []string {
+                if len(stmts) == 0 { return stmts }
+                if immediate && deletesNeedDeferral(desired, tables) { stmts = append([]string{"set constraints all deferred;"}, stmts...) }
+                immediate = true
+                return append(stmts, "set constraints all immediate;")
+            }
+            deletes = settle(deletes, tables)
+            lateDeletes = settle(lateDeletes, lateTables)
         }
     }
     return early, writes, deletes, lateDeletes

@@ -3305,7 +3305,7 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
         referenced := referencedByDrops(live, desired)
         laterData = func(fq string) bool { return len(referenced[fq]) > 0 }
     }
-    memberData, dataWrites, dataDeletes, lateDataDeletes := planData(live, desired, prune, dataSettled, laterData)
+    memberData, dataWrites, dataDeletes, lateDataDeletes := planData(live, desired, unsafe, prune, dataSettled, laterData)
     dataFirst, dataTriggers := dataFirstTables(live, desired), []string{}
     triggersOf := func(fq string) *[]string {
         if dataFirst[fq] { return &dataTriggers }
@@ -3864,7 +3864,6 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
     plan.Alters = append(plan.Alters, updatePost...)
     plan.Alters = append(plan.Alters, typeChangePost...)
     plan.Alters = append(plan.Alters, schemaRevokes...)
-    if len(dataDeletes) > 0 && dataDefersEvents(live, desired) { dataDeletes = append(dataDeletes, "set constraints all immediate;") }
     plan.Drops = append(dataDeletes, plan.Drops...)
     if prune && settled != nil {
         pruned := planPrune(live, desired, opts.MigrationsTable, prunePlanned{drops: plan.Drops}, settled)
@@ -3875,7 +3874,6 @@ func planWith(live *Live, desired *schema.Database, opts Options) *PlanDiff {
         pruned := planPrune(live, desired, opts.MigrationsTable, prunePlanned{drops: plan.Drops, statements: statements, columns: droppedColumns}, nil)
         plan.Drops = slices.DeleteFunc(plan.Drops, func(stmt string) bool { return pruned.keptColumns[stmt] })
         plan.Drops = append(orderDrops(live, append(append(pruned.early, plan.Drops...), pruned.late...)), lateDataDeletes...)
-        if len(lateDataDeletes) > 0 && dataDefersEvents(live, desired) { plan.Drops = append(plan.Drops, "set constraints all immediate;") }
         plan.Warnings = append(plan.Warnings, pruned.warnings...)
         _, inheritWarnings := keptInheritanceChildren(live, desired, opts.MigrationsTable, pruned.kept)
         plan.Warnings = append(plan.Warnings, inheritWarnings...)
