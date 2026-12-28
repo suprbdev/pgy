@@ -35,7 +35,7 @@ func TestOrderJoinsFilesOfARecreation(t *testing.T) {
 	}
 	order := func(rc ...diff.Recreation) [][]string {
 		var out [][]string
-		for _, g := range order(groups, files, newIndex(full), rc) {
+		for _, g := range order(groups, files, newIndex(full), rc, nil) {
 			out = append(out, g.Files)
 		}
 		return out
