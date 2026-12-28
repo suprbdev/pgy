@@ -103,7 +103,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     ix := newIndex(full)
     ordered := order(groups, files, ix, diff.Recreations(live, full, opts), rowEdges(groups, paths, files, diff.RowReferences(live, full)))
     declaredBy := lastDeclaring(ordered, files)
-    referencedBy := diff.ReferencedByDrops(live, full)
+    waitsFor := diff.DeletesWaitFor(live, full)
     renamed := diff.AfterRenames(live, full)
     var laterDrops []string
     if len(ordered) > 1 && opts.Unsafe && hasRows(full) {
@@ -164,7 +164,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     var prev *schema.Database
     var pending []diff.Warning
     var dropped, ran []string
-    settled := map[string]bool{}
+    settled, postponed := map[string]bool{}, map[string]bool{}
     for i, g := range ordered {
         for _, f := range g.Files { included[f] = true }
         last := i == len(ordered)-1
@@ -178,12 +178,14 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
             }
             stepOpts.Settled = func(rel string) bool { return now[rel] }
             stepOpts.LaterDrops = laterDrops
-            stepOpts.LaterRows = func(rel string) bool {
-                for _, r := range referencedBy[rel] {
-                    if !settled[r] { return true }
+            for again := true; again; {
+                again = false
+                for rel := range now {
+                    if postponed[rel] || !slices.ContainsFunc(waitsFor[rel], func(r string) bool { return !settled[r] || postponed[r] }) { continue }
+                    postponed[rel], again = true, true
                 }
-                return false
             }
+            stepOpts.LaterRows = func(rel string) bool { return postponed[rel] }
         }
         before := diff.SimulateWith(live, prev, opts, dropped...)
         p := diff.PlanWith(before, cur, stepOpts)

@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 
@@ -67,6 +68,87 @@ func RowReferences(live *Live, desired *schema.Database) []RowReference {
 				out = append(out, r)
 			}
 		}
+	}
+	return out
+}
+
+// DeletesWaitFor returns the tables whose live data rows --prune deletes
+// planning desired (see planData), each with the tables, sorted, that may
+// reference those rows until the plan has changed them: tables whose foreign
+// key the plan drops (see referencedByDrops), and tables with a foreign key
+// the plan keeps, changes or adds, when the plan deletes rows of them too or
+// updates the columns of the foreign key. When the changes are made in
+// transactions of their own, as with diff --split, the rows can only be
+// deleted along with those changes or after them. The action of the foreign
+// key and whether it is deferred make no difference: a deferred one is
+// checked when the transaction ends, and a cascading one would delete a row
+// that is still to be updated.
+func DeletesWaitFor(live *Live, desired *schema.Database) map[string][]string {
+	if live == nil || desired == nil {
+		return nil
+	}
+	live, _ = applyRenames(live, desired)
+	targets := prunedRowTables(live, desired)
+	if len(targets) == 0 {
+		return nil
+	}
+	pruned := map[string]bool{}
+	for _, fq := range targets {
+		pruned[fq] = true
+	}
+	out := referencedByDrops(live, desired)
+	add := func(ref, fq string) {
+		if ref != fq && !slices.Contains(out[ref], fq) {
+			out[ref] = append(out[ref], fq)
+		}
+	}
+	for _, fq := range sortedKeys(live.TableData) {
+		dt, ld := desired.Tables[fq], live.TableData[fq]
+		if dt == nil || dt.Data == nil || ld == nil {
+			continue
+		}
+		changes := func(string) bool { return true }
+		if !pruned[fq] {
+			var updated []string
+			for _, cols := range ld.Changed {
+				updated = append(updated, cols...)
+			}
+			if len(updated) == 0 {
+				continue
+			}
+			uses := columnRefs(updated...)
+			changes = func(columns string) bool { return uses(columns) }
+		}
+		for _, fk := range dt.ForeignKeys {
+			if fk == nil || fk.NotEnforced {
+				continue
+			}
+			if ref := qualifyName(fk.RefTable); pruned[ref] && changes("("+joinIdentList(fk.Columns)+")") {
+				add(ref, fq)
+			}
+		}
+		lt := live.Tables[fq]
+		if lt == nil {
+			continue
+		}
+		for _, name := range sortedKeys(lt.ConstraintDefs) {
+			def := lt.ConstraintDefs[name]
+			if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(def)), "FOREIGN KEY") || liveNotEnforced(def) {
+				continue
+			}
+			columns, _, _ := strings.Cut(def, ")")
+			if !changes(columns) {
+				continue
+			}
+			for _, ref := range targets {
+				if regexp.MustCompile(`REFERENCES ` + relationPattern(ref) + `\(`).MatchString(def) {
+					add(ref, fq)
+				}
+			}
+		}
+	}
+	for _, waits := range out {
+		slices.Sort(waits)
 	}
 	return out
 }
