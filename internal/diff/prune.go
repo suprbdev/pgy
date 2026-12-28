@@ -60,8 +60,8 @@ type Options struct {
     Settled func(relation string) bool
     // LaterRows, with Settled, accepts the settled tables whose undeclared
     // data rows the step leaves to the step that plans the whole schema,
-    // since a table or foreign key a later step drops may still reference
-    // them (see ReferencedByDrops).
+    // since rows or foreign keys that only a later step deletes, updates or
+    // drops may still reference them (see DeletesWaitFor).
     LaterRows func(relation string) bool
     // LaterDrops, with Settled, holds the drops of the plan of the whole
     // schema, some of which only a later step makes. The step makes sure
@@ -74,27 +74,27 @@ type Options struct {
     Earlier []string
 }
 
-// ReferencedByDrops returns the tables whose live data rows --prune deletes
+// prunedRowTables returns the tables whose live data rows --prune deletes
+// planning desired (see planData), sorted.
+func prunedRowTables(live *Live, desired *schema.Database) []string {
+    var out []string
+    for _, fq := range sortedKeys(live.TableData) {
+        dt, ld := desired.Tables[fq], live.TableData[fq]
+        if dt != nil && dt.Data != nil && ld != nil && len(ld.Extra) > 0 && !desired.External.HasRelation(fq) { out = append(out, fq) }
+    }
+    return out
+}
+
+// referencedByDrops returns the tables whose live data rows --prune deletes
 // planning desired (see planData) that a foreign key the plan drops
 // references, each with the tables holding such foreign keys, sorted: live
 // tables desired does not declare, and declared tables whose foreign key
 // desired no longer declares. The rows are deleted once those drops have
 // run, so that a RESTRICT or NO ACTION foreign key does not reject the
-// delete and a cascading one does not act on rows about to go anyway.
-func ReferencedByDrops(live *Live, desired *schema.Database) map[string][]string {
-    if live == nil || desired == nil { return nil }
-    live, _ = applyRenames(live, desired)
-    return referencedByDrops(live, desired)
-}
-
-// referencedByDrops is ReferencedByDrops for a live database the renames of
-// desired have already been applied to.
+// delete and a cascading one does not act on rows about to go anyway. The
+// renames of desired must have been applied to live.
 func referencedByDrops(live *Live, desired *schema.Database) map[string][]string {
-    var targets []string
-    for _, fq := range sortedKeys(live.TableData) {
-        dt, ld := desired.Tables[fq], live.TableData[fq]
-        if dt != nil && dt.Data != nil && ld != nil && len(ld.Extra) > 0 && !desired.External.HasRelation(fq) { targets = append(targets, fq) }
-    }
+    targets := prunedRowTables(live, desired)
     if len(targets) == 0 { return nil }
     type droppedFK struct{ table, def string }
     var fks []droppedFK
