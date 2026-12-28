@@ -101,7 +101,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
     for p, d := range files { files[p] = diff.ResolveColumnTypes(live, d, full, opts) }
     full = diff.ResolveColumnTypes(live, full, full, opts)
     ix := newIndex(full)
-    ordered := order(groups, files, ix, diff.Recreations(live, full, opts))
+    ordered := order(groups, files, ix, diff.Recreations(live, full, opts), rowEdges(groups, paths, files, diff.RowReferences(live, full)))
     declaredBy := lastDeclaring(ordered, files)
     referencedBy := diff.ReferencedByDrops(live, full)
     renamed := diff.AfterRenames(live, full)
@@ -253,8 +253,9 @@ func lastDeclaring(groups []Group, files map[string]*schema.Database) map[string
 // created again after it, in one step. That step also has to come after
 // everything else its tables and views refer to, since a later group would
 // otherwise replace a part that is already gone, and be the last one when it
-// needs a drop that only the last step makes.
-func order(groups []Group, files map[string]*schema.Database, ix *index, recreations []diff.Recreation) []Group {
+// needs a drop that only the last step makes. rows holds, for each group, the
+// groups that write data rows its own statements need (see rowEdges).
+func order(groups []Group, files map[string]*schema.Database, ix *index, recreations []diff.Recreation, rows []map[int]bool) []Group {
     n := len(groups)
     hard := make([]map[int]bool, n)
     soft := make([]map[int]bool, n)
@@ -264,6 +265,9 @@ func order(groups []Group, files map[string]*schema.Database, ix *index, recreat
     }
     home := homes(groups, files)
     recreates := recreatingGroups(groups, files, recreations, hard)
+    for gi, deps := range rows {
+        for h := range deps { hard[gi][h] = true }
+    }
     for gi, g := range groups {
         own := map[ref]bool{}
         for _, f := range g.Files {
@@ -327,6 +331,39 @@ func order(groups []Group, files map[string]*schema.Database, ix *index, recreat
         if pick < 0 { pick = fallback }
         done[pick] = true
         out = append(out, mergeGroups(groups, comps[pick]))
+    }
+    return out
+}
+
+// rowEdges returns, for each group, the groups that have to come before it
+// because data rows reference rows those write. That is the group that writes
+// the referencing rows, or, for a foreign key that the plan adds in a file
+// other than the table's own, the group that adds it. A foreign key to a
+// table that its own group creates along with the rows needs no such edge: it
+// is added in that group or a later one, after the rows.
+func rowEdges(groups []Group, paths []string, files map[string]*schema.Database, refs []diff.RowReference) []map[int]bool {
+    out := make([]map[int]bool, len(groups))
+    for i := range out { out[i] = map[int]bool{} }
+    if len(refs) == 0 { return out }
+    groupOf := map[string]int{}
+    for gi, g := range groups {
+        for _, f := range g.Files { groupOf[f] = gi }
+    }
+    home, writer, adder := homes(groups, files), map[string]int{}, map[[2]string]int{}
+    for _, p := range paths {
+        for fq, t := range files[p].Tables {
+            if t == nil { continue }
+            if t.Data != nil { writer[fq] = groupOf[p] }
+            for _, fk := range t.ForeignKeys {
+                if fk != nil { adder[[2]string{fq, fk.Name}] = groupOf[p] }
+            }
+        }
+    }
+    for _, r := range refs {
+        from, to := writer[r.Table], writer[r.RefTable]
+        if !r.RefLive && to == home[ref{kindTable, r.RefTable}] { continue }
+        if add := adder[[2]string{r.Table, r.ForeignKey}]; !r.Live && add != home[ref{kindTable, r.Table}] { from = add }
+        if from != to { out[from][to] = true }
     }
     return out
 }
