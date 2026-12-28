@@ -304,7 +304,7 @@ func (r *renamer) wrappers(d *schema.Database) {
 
 // simulateWrappers records in out the foreign-data wrappers a plan for
 // desired leaves behind.
-func simulateWrappers(out *Live, desired *schema.Database) {
+func simulateWrappers(out *Live, desired *schema.Database, grants grantSimulator) {
 	for name, w := range desired.ForeignDataWrappers {
 		if w == nil {
 			continue
@@ -337,7 +337,7 @@ func simulateWrappers(out *Live, desired *schema.Database) {
 			lw.Comment = w.Comment
 		}
 		if w.Grants != nil {
-			lw.Grants = simulateACL(nil, resolveGrantRoles(w.Grants, out.CurrentUser))
+			lw.Grants = grants.member("fdw:"+name, "", true, lw.Grants, w.Grants)
 		}
 		if w.GrantedBy != nil {
 			lw.Grants = simulateGrantedBy(out, "fdw:"+name, "", lw.Owner, lw.Grants, w.Grants != nil, w.GrantedBy)
@@ -347,24 +347,4 @@ func simulateWrappers(out *Live, desired *schema.Database) {
 		}
 		out.Wrappers[name] = lw
 	}
-}
-
-// simulateACL is the ACL a grants block leaves behind: the privileges it
-// lists, and those of public when the block neither lists nor covers
-// PUBLIC.
-func simulateACL(public map[string]bool, desired map[string][]string) map[string]map[string]bool {
-	out := map[string]map[string]bool{}
-	for role, privs := range desired {
-		if len(privs) == 0 {
-			continue
-		}
-		out[role] = map[string]bool{}
-		for _, p := range privs {
-			out[role][strings.ToLower(p)] = true
-		}
-	}
-	if _, listed := desired["public"]; !listed && len(public) > 0 {
-		out["public"] = cloneSet(public)
-	}
-	return out
 }

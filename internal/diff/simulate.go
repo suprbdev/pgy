@@ -12,8 +12,14 @@ import (
 // followed by drops, the drops of the earlier steps of a split plan (see
 // Options.Settled): the parts of tables and views they remove are gone from
 // the copy, and so are the dependents of routines and extensions they
-// remove.
+// remove. The plan is one with the default Options; see SimulateWith.
 func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
+    return SimulateWith(live, desired, Options{}, drops...)
+}
+
+// SimulateWith is Simulate for a plan with opts, whose PublicGrants and
+// External decide which privileges of PUBLIC the plan revokes.
+func SimulateWith(live *Live, desired *schema.Database, opts Options, drops ...string) *Live {
     out := cloneLive(live.scoped())
     if desired == nil {
         forgetDrops(out, drops)
@@ -25,6 +31,7 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
     out, _ = applyRenames(out, desired)
     out = simulateExprProbes(out, desired)
     simulateRenamedArguments(out, desired)
+    grants := grantSimulator{live: out, mode: opts.PublicGrants, external: opts.External}
     if desired.DatabaseSettings != nil { out.DatabaseConfig = simulateConfig(desired.DatabaseSettings) }
     for role, set := range desired.DatabaseRoleSettings {
         if out.DatabaseRoleConfig == nil { out.DatabaseRoleConfig = map[string]map[string]string{} }
@@ -61,7 +68,7 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
         if !systemSchema(s) { out.Schemas[s] = true }
     }
     for s, g := range desired.SchemaGrants {
-        out.SchemaGrants[s] = simulateGrants(out.SchemaGrants[s], g)
+        out.SchemaGrants[s] = grants.member("schema:"+s, "", s != "public", out.SchemaGrants[s], g)
     }
     for s, gb := range desired.SchemaGrantedBy {
         out.SchemaGrants[s] = simulateGrantedBy(out, "schema:"+s, "", objectOwner(out, "schema:"+s, desired.SchemaOwners[s]), out.SchemaGrants[s], desired.SchemaGrants[s] != nil, gb)
@@ -164,17 +171,13 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
             }
         }
         if td.Comment != "" { out.TypeComments[k] = td.Comment }
-        if td.Grants != nil { out.TypeGrants[k] = simulateGrants(out.TypeGrants[k], td.Grants) }
+        grants.typ(k, td.Grants, td.RevokePublic)
         if td.GrantedBy != nil { out.TypeGrants[k] = simulateGrantedBy(out, "type:"+k, "", objectOwner(out, "type:"+k, td.Owner), out.TypeGrants[k], td.Grants != nil, td.GrantedBy) }
-        if td.RevokePublic {
-            if out.TypePublicRevoked == nil { out.TypePublicRevoked = map[string]bool{} }
-            out.TypePublicRevoked[k] = true
-        }
     }
 
     simulateOwnersAndDefaults(out, desired)
-    simulateLanguages(out, desired)
-    simulateWrappers(out, desired)
+    simulateLanguages(out, desired, grants)
+    simulateWrappers(out, desired, grants)
 
     for name, s := range desired.Servers {
         if s == nil { continue }
@@ -189,7 +192,7 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
         }
         if s.Options != nil { ls.Options = cloneMap(s.Options, nil) }
         if prev := out.Servers[name]; prev != nil { ls.Grants = prev.Grants }
-        if s.Grants != nil { ls.Grants = simulateGrants(ls.Grants, s.Grants) }
+        if s.Grants != nil { ls.Grants = grants.plain(false, ls.Grants, s.Grants) }
         if s.GrantedBy != nil { ls.Grants = simulateGrantedBy(out, "srv:"+name, "", resolveRole(ls.Owner, out.CurrentUser), ls.Grants, s.Grants != nil, s.GrantedBy) }
         if out.Servers == nil { out.Servers = map[string]*LiveServer{} }
         out.Servers[name] = ls
@@ -280,12 +283,8 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
         ld.CheckComments = map[string]string{}
         for name, c := range dm.CheckComments { ld.CheckComments[truncateIdent(name)] = c }
         out.DomainDefs[k] = ld
-        if dm.Grants != nil { out.TypeGrants[k] = simulateGrants(out.TypeGrants[k], dm.Grants) }
+        grants.typ(k, dm.Grants, dm.RevokePublic)
         if dm.GrantedBy != nil { out.TypeGrants[k] = simulateGrantedBy(out, "type:"+k, "", objectOwner(out, "type:"+k, dm.Owner), out.TypeGrants[k], dm.Grants != nil, dm.GrantedBy) }
-        if dm.RevokePublic {
-            if out.TypePublicRevoked == nil { out.TypePublicRevoked = map[string]bool{} }
-            out.TypePublicRevoked[k] = true
-        }
         if dm.Comment != "" { out.TypeComments[k] = dm.Comment }
     }
 
@@ -306,13 +305,13 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
         if sq.OwnedBy != "" { ls.Owner = qualifyOwnedBy(k, sq.OwnedBy) }
         out.SequenceDefs[k] = ls
         if sq.Comment != "" { out.RelComments[k] = sq.Comment }
-        if sq.Grants != nil { out.TableGrants[k] = simulateGrants(out.TableGrants[k], sq.Grants) }
+        if sq.Grants != nil { out.TableGrants[k] = grants.member("rel:"+k, "", true, out.TableGrants[k], sq.Grants) }
         if sq.GrantedBy != nil { out.TableGrants[k] = simulateGrantedBy(out, "rel:"+k, "", objectOwner(out, "rel:"+k, sq.Owner), out.TableGrants[k], sq.Grants != nil, sq.GrantedBy) }
     }
 
     for k, f := range desired.Functions {
         if f == nil { continue }
-        simulateFunction(out, k, f)
+        simulateFunction(out, k, f, grants)
     }
 
     for k, pr := range desired.Procedures {
@@ -341,12 +340,8 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
         if pr.Security != "" { lp.Security = strings.ToLower(pr.Security) }
         out.Procedures[norm] = true
         out.ProcedureDefs[norm] = lp
-        if pr.RevokePublic {
-            out.FunctionPublicExec[norm] = false
-        } else if !existed {
-            out.FunctionPublicExec[norm] = true
-        }
-        if pr.Grants != nil { out.FunctionGrants[norm] = simulateGrants(out.FunctionGrants[norm], pr.Grants) }
+        if !existed { out.FunctionPublicExec[norm] = true }
+        grants.routine(norm, pr.Grants, pr.RevokePublic)
         if pr.GrantedBy != nil { out.FunctionGrants[norm] = simulateGrantedBy(out, "proc:"+norm, "", objectOwner(out, "proc:"+norm, pr.Owner), out.FunctionGrants[norm], pr.Grants != nil, pr.GrantedBy) }
         if pr.Comment != "" { out.FunctionComments[norm] = pr.Comment }
     }
@@ -354,13 +349,9 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
     for k, ag := range desired.Aggregates {
         if ag == nil { continue }
         norm := normalizeFunctionSignature(schema.RoutineName(k) + aggregateArgs(ag.ArgsSig))
-        if ag.Grants != nil { out.FunctionGrants[norm] = simulateGrants(out.FunctionGrants[norm], ag.Grants) }
+        if out.AggregateDefs[norm] == nil && !ag.AttributeOnly() { out.FunctionPublicExec[norm] = true }
+        grants.routine(norm, ag.Grants, ag.RevokePublic)
         if ag.GrantedBy != nil { out.FunctionGrants[norm] = simulateGrantedBy(out, "proc:"+norm, "", objectOwner(out, "proc:"+norm, ag.Owner), out.FunctionGrants[norm], ag.Grants != nil, ag.GrantedBy) }
-        if ag.RevokePublic {
-            out.FunctionPublicExec[norm] = false
-        } else if out.AggregateDefs[norm] == nil && !ag.AttributeOnly() {
-            out.FunctionPublicExec[norm] = true
-        }
         if ag.Comment != "" { out.FunctionComments[norm] = ag.Comment }
         if ag.SFunc == "" { continue }
         parallel := ag.Parallel
@@ -474,12 +465,12 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
                 out.ViewOptions[k] = vo
             }
         }
-        if vw.Grants != nil { out.TableGrants[k] = simulateGrants(out.TableGrants[k], vw.Grants) }
+        if vw.Grants != nil { out.TableGrants[k] = grants.member("rel:"+k, "", true, out.TableGrants[k], vw.Grants) }
         if vw.GrantedBy != nil { out.TableGrants[k] = simulateGrantedBy(out, "rel:"+k, "", objectOwner(out, "rel:"+k, vw.Owner), out.TableGrants[k], vw.Grants != nil, vw.GrantedBy) }
         for col, g := range vw.ColumnGrants {
             if g == nil { continue }
             if out.ColumnGrants[k] == nil { out.ColumnGrants[k] = map[string]map[string]map[string]bool{} }
-            out.ColumnGrants[k][col] = simulateGrants(out.ColumnGrants[k][col], g)
+            out.ColumnGrants[k][col] = grants.plain(false, out.ColumnGrants[k][col], g)
         }
         for col, gb := range vw.ColumnGrantedBy {
             if out.ColumnGrants[k] == nil { out.ColumnGrants[k] = map[string]map[string]map[string]bool{} }
@@ -499,7 +490,7 @@ func Simulate(live *Live, desired *schema.Database, drops ...string) *Live {
 
     for fq, dt := range desired.Tables {
         if dt == nil { continue }
-        simulateTable(out, fq, dt)
+        simulateTable(out, fq, dt, grants)
     }
     forgetDrops(out, drops)
     return out
@@ -611,7 +602,7 @@ func dependentDropped(d ColumnDependent, dropped map[string]bool) bool {
     return false
 }
 
-func simulateFunction(out *Live, k string, f *schema.Function) {
+func simulateFunction(out *Live, k string, f *schema.Function, grants grantSimulator) {
     sig := schema.RoutineName(k) + f.ArgsSig
     norm := normalizeFunctionSignature(sig)
     prev := out.FunctionDefs[norm]
@@ -650,8 +641,7 @@ func simulateFunction(out *Live, k string, f *schema.Function) {
     } else {
         out.Functions[sig] = true
     }
-    if f.RevokePublic { out.FunctionPublicExec[norm] = false }
-    if f.Grants != nil { out.FunctionGrants[norm] = simulateGrants(out.FunctionGrants[norm], f.Grants) }
+    grants.routine(norm, f.Grants, f.RevokePublic)
     if f.GrantedBy != nil { out.FunctionGrants[norm] = simulateGrantedBy(out, "proc:"+norm, "", objectOwner(out, "proc:"+norm, f.Owner), out.FunctionGrants[norm], f.Grants != nil, f.GrantedBy) }
     if f.Comment != "" { out.FunctionComments[norm] = f.Comment }
 }
@@ -731,7 +721,7 @@ func simulateCreatorGrant(out *Live, role string) {
     out.RoleMemberOptions[out.CurrentUser][role] = &LiveMembership{Admin: true, Grantors: grantors}
 }
 
-func simulateTable(out *Live, fq string, dt *schema.Table) {
+func simulateTable(out *Live, fq string, dt *schema.Table, grants grantSimulator) {
     lt := out.Tables[fq]
     if foreignKindMismatch(dt, lt) { return }
     if lt == nil {
@@ -805,7 +795,7 @@ func simulateTable(out *Live, fq string, dt *schema.Table) {
         if c.PrimaryKey { lt.HasPK = true }
         if c.Grants != nil {
             if out.ColumnGrants[fq] == nil { out.ColumnGrants[fq] = map[string]map[string]map[string]bool{} }
-            out.ColumnGrants[fq][cn] = simulateGrants(out.ColumnGrants[fq][cn], c.Grants)
+            out.ColumnGrants[fq][cn] = grants.plain(grants.external.InSchema(fq), out.ColumnGrants[fq][cn], c.Grants)
         }
         if c.GrantedBy != nil {
             if out.ColumnGrants[fq] == nil { out.ColumnGrants[fq] = map[string]map[string]map[string]bool{} }
@@ -917,22 +907,9 @@ func simulateTable(out *Live, fq string, dt *schema.Table) {
     }
     if dt.Tablespace != "" { lt.Tablespace = dt.Tablespace }
     if dt.AccessMethod != "" { lt.AccessMethod = dt.AccessMethod }
-    if dt.Grants != nil { out.TableGrants[fq] = simulateGrants(out.TableGrants[fq], dt.Grants) }
+    if dt.Grants != nil { out.TableGrants[fq] = grants.member("rel:"+fq, "", true, out.TableGrants[fq], dt.Grants) }
     if dt.GrantedBy != nil { out.TableGrants[fq] = simulateGrantedBy(out, "rel:"+fq, "", objectOwner(out, "rel:"+fq, dt.Owner), out.TableGrants[fq], dt.Grants != nil, dt.GrantedBy) }
     if dt.Comment != "" { out.RelComments[fq] = dt.Comment }
-}
-
-func simulateGrants(live map[string]map[string]bool, desired map[string][]string) map[string]map[string]bool {
-    out := map[string]map[string]bool{}
-    for role, privs := range desired {
-        out[role] = map[string]bool{}
-        for _, p := range privs { out[role][strings.ToLower(p)] = true }
-    }
-    for priv := range live["public"] {
-        if out["public"] == nil { out["public"] = map[string]bool{} }
-        out["public"][priv] = true
-    }
-    return out
 }
 
 func mapKeys[V any](m map[string]V) []string {

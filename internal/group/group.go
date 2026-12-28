@@ -185,7 +185,7 @@ func Plan(live *diff.Live, paths []string, groups []Group, opts diff.Options) ([
                 return false
             }
         }
-        before := diff.Simulate(live, prev, dropped...)
+        before := diff.SimulateWith(live, prev, opts, dropped...)
         p := diff.PlanWith(before, cur, stepOpts)
         p.Warnings = append(pending, diff.KeepExisting(p.Warnings, live, full)...)
         pending = nil
