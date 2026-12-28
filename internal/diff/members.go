@@ -205,6 +205,16 @@ func memberLiveGrants(live *Live, mode PublicGrants, key, publicDefault string, 
 	return withoutInitialGrants(liveG, initial, desired, mode == PublicAuthoritative)
 }
 
+// managedGrants returns the part of liveG, the ACL of the object with
+// Live.ExtensionMembers key key, that a grants block desired reconciles under
+// mode: without what its extension granted (see memberLiveGrants) and
+// without the grantees ext leaves alone (see withoutExternalGrantees).
+func managedGrants(live *Live, ext *schema.External, mode PublicGrants, key, publicDefault string, liveG map[string]map[string]bool, desired map[string][]string) map[string]map[string]bool {
+	kind, name, _ := strings.Cut(key, ":")
+	inExternal := kind == "schema" && ext.HasSchema(name) || kind != "schema" && ext.InSchema(name)
+	return withoutExternalGrantees(ext, inExternal, memberLiveGrants(live, mode, key, publicDefault, liveG, desired), desired)
+}
+
 // publicRevokedByExtension reports whether a grants block that doesn't list
 // public covers PUBLIC on the extension member key all the same under mode
 // PublicByKind, which otherwise leaves PUBLIC's default privilege on objects

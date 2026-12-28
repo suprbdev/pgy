@@ -146,7 +146,7 @@ func ifTrustedLanguage(name string, stmts []string) string {
 
 // simulateLanguages records in out the language privileges a plan for
 // desired leaves behind.
-func simulateLanguages(out *Live, desired *schema.Database) {
+func simulateLanguages(out *Live, desired *schema.Database, grants grantSimulator) {
 	for name, l := range desired.Languages {
 		if l == nil || l.Grants == nil && l.GrantedBy == nil {
 			continue
@@ -159,7 +159,7 @@ func simulateLanguages(out *Live, desired *schema.Database) {
 			continue
 		}
 		if l.Grants != nil {
-			ll.Grants = simulateACL(ll.Grants["public"], resolveGrantRoles(l.Grants, out.CurrentUser))
+			ll.Grants = grants.member("language:"+name, "usage", false, ll.Grants, l.Grants)
 		}
 		if l.GrantedBy != nil {
 			ll.Grants = simulateGrantedBy(out, "language:"+name, "", ll.Owner, ll.Grants, l.Grants != nil, l.GrantedBy)

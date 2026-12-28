@@ -6279,9 +6279,7 @@ func planGrantChunks(live *Live, desired *schema.Database, mode PublicGrants) ([
     applyDefaultPrivileges(acls, rows, live.CurrentUser, desired.DefaultPrivileges)
     created := func(k, kind string) map[string]map[string]bool { return CreatedGrants(acls, live.CurrentUser, k, kind) }
     member := func(key, publicDefault string, liveG map[string]map[string]bool, g map[string][]string) map[string]map[string]bool {
-        kind, name, _ := strings.Cut(key, ":")
-        inExternal := kind == "schema" && desired.External.HasSchema(name) || kind != "schema" && desired.External.InSchema(name)
-        return withoutExternalGrantees(desired.External, inExternal, memberLiveGrants(live, mode, key, publicDefault, liveG, g), g)
+        return managedGrants(live, desired.External, mode, key, publicDefault, liveG, g)
     }
     coversMember := func(key, publicDefault string, g map[string][]string) (bool, func(rv, gr []string)) {
         if why, ok := publicRevokedByExtension(live, mode, key, publicDefault, g); ok {
