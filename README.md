@@ -89,7 +89,7 @@ pgy migrate                # applies pending migrations, each in its own transac
 pgy status                 # current, last and pending migrations
 ```
 
-From then on, edit the YAML and repeat steps 3 and 4. In CI, `pgy diff` against a database migrated to `main` exits 0 when the YAML and the migrations agree.
+From then on, edit the YAML and repeat steps 3 and 4. In CI, `pgy verify` exits 0 when the migrations produce the schema the YAML describes (see [Verifying migrations](#verifying-migrations)).
 
 ## Editor support
 
@@ -108,6 +108,7 @@ Settings come from flags, then environment variables, then a config file, then d
 | Flag | Environment | Default | |
 |------|-------------|---------|---|
 | `--dsn` | `PGY_DSN` | | PostgreSQL connection string |
+| `pgy verify --scratch-dsn` | `PGY_SCRATCH_DSN` | | server `pgy verify` creates its temporary database on (see [Verifying migrations](#verifying-migrations)); `scratch_dsn` in the config |
 | `--schema-root` | `PGY_SCHEMA_ROOT` | `.` | directory with the YAML files; `pgy diff` and `pgy validate` fail when it does not exist or holds none (a schema that is empty on purpose is a file holding `{}`) |
 | `--schemas` | `PGY_SCHEMAS` | every `.yml`/`.yaml` under the root, except dotfiles, pgy config files and files in dot-directories, `node_modules` and `vendor` | comma-separated files, relative to the root; a missing file is an error |
 | `--migrations-dir` | `PGY_MIGRATIONS_DIR` | `./migrations` | |
@@ -207,6 +208,7 @@ policy:
 | `pgy commit NAME` | Turns the buffer into `migrations/NNNN_NAME.sql` with a checksum header. Some changes add files around it: `NNNN_NAME_extension_updates.sql` first for extension updates, `NNNN_NAME_enum_values.sql` before it for new enum labels, and `NNNN_NAME_concurrent.sql` after it for statements that must run outside a transaction. A split buffer writes several groups. Warns when a schema file changed after `pgy diff` wrote the buffer. |
 | `pgy migrate [--dry-run] [--until N] [--limit N] [--lock-timeout D] [--statement-timeout D] [--retries N] [--retry-wait D] [--single-transaction]` | Applies pending migrations in order, each in its own transaction, after verifying checksums. `--retries` retries a migration that failed to get a lock. `--single-transaction` applies them all in one transaction instead (see [Applying migrations in one transaction](#applying-migrations-in-one-transaction)). |
 | `pgy status [--json]` | Shows the current, last and pending migrations, and history warnings. Exits 2 when some are pending. Notes when `pgy migrate` would apply them in a single transaction (`single_transaction` in `--json`). |
+| `pgy verify --scratch-dsn DSN [--in-place] [--no-prune] [--json]` | Applies every migration to a temporary database and compares the result with the YAML. Exits 2 and prints the remaining SQL when they differ (see [Verifying migrations](#verifying-migrations)). |
 | `pgy init` | Creates the migrations table. `migrate` and `status` also create it when it is missing. Only what is missing is created: a role without `CREATE` on the database can use a migrations table in a schema it owns (`--migrations-table app.pgy_migrations`), and one that already exists needs no `CREATE` privilege at all. |
 | `pgy mark-applied --force NAME` | Records migrations up to NAME as applied without running them, and removes later records. |
 
@@ -285,6 +287,46 @@ Each migration normally runs in its own transaction. A migration whose leading c
 A plan that adds enum labels likewise puts the `ALTER TYPE ... ADD VALUE` statements in a migration of their own, numbered before the rest. PostgreSQL rejects a new label until the transaction that added it commits, and this lets the main migration use it in defaults, checks, indexes, views, partitions and `data:` rows.
 
 A migration whose leading comment lines include `-- pgy:new-session` runs each statement outside a transaction as the first statement of a connection opened for it, with `--lock-timeout` and `--statement-timeout` passed as connection parameters, and is recorded once every statement succeeded. `pgy diff` puts `ALTER EXTENSION ... UPDATE` into such a migration, numbered before the rest, because some extensions (TimescaleDB) accept an update only as the first statement of a session (see [Updating extensions](docs/schema.md#updating-extensions)). Like no-transaction migrations, these are not retried by `--retries`.
+
+### Verifying migrations
+
+`pgy verify` checks that the committed migrations still produce the schema the YAML describes. It catches a YAML change without a migration, a migration edited by hand, a buffer that was committed in part, and a migration generated against a database that had drifted.
+
+```sh
+pgy verify --schema-root schemas --scratch-dsn postgres://postgres:postgres@localhost:5432/postgres
+```
+
+It creates a database named `pgy_verify_<random>` from `template0` on that server, applies every migration to it in order, compares the result with the YAML and drops the database again, also when it fails or is interrupted. The role needs `CREATEDB`. `--dsn` is never used.
+
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | the migrations produce the schema the YAML describes |
+| 2 | they don't; the remaining SQL is printed to stdout, and everything else goes to stderr |
+| 1 | a migration failed or its checksum doesn't match, the schema files have errors, or something else went wrong |
+
+- **What counts as a difference:** everything `pgy diff --unsafe --prune` would change, since nothing here holds data. An extra column or table that the migrations create and the YAML doesn't declare is a difference too. `--no-prune` ignores undeclared objects; use it when migrations create objects that the YAML leaves out on purpose, or with a `--schemas` subset. The `external:` and `prune:` blocks of the config apply as usual.
+- **What it can't see:** the actions of rules and SQL-standard routine bodies, which pgy can't compare and `pgy diff` applies only with `replace: true`.
+- **`--in-place`** applies the migrations to the database `--scratch-dsn` names instead, for a role without `CREATEDB`. The database must be empty, apart from extensions, and keeps the result.
+- **`--json`** prints `clean`, `migrations` (how many were applied), `sql` and `warnings`.
+- **`--strict`** makes it exit 1 on the warnings of the plan whose kind `ci.fail_on` lists, except `lock` and `public_revoke`, which are about databases in use.
+- **Transactions:** each migration runs in its own transaction unless it is marked otherwise, also with `migrate.single_transaction` set, which applies to the migrations pending at one time rather than to the whole history.
+
+> **Warning:** roles belong to the whole server, not to one database. Roles that migrations create stay on the scratch server, and migrations that alter roles alter them for every database there. Use a throwaway server, such as a CI service container, never the one production runs on.
+
+In GitHub Actions:
+
+```yaml
+services:
+  postgres:
+    image: postgres:18
+    env: {POSTGRES_PASSWORD: postgres}
+    ports: ["5432:5432"]
+    options: --health-cmd pg_isready --health-interval 2s --health-retries 15
+steps:
+  - run: pgy verify --schema-root schemas
+    env:
+      PGY_SCRATCH_DSN: postgres://postgres:postgres@localhost:5432/postgres
+```
 
 ### Applying migrations in one transaction
 

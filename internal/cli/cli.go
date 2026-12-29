@@ -18,6 +18,9 @@ import (
 type GlobalConfig struct {
     ConfigPath    string
     DSN           string
+    // ScratchDSN (PGY_SCRATCH_DSN, scratch_dsn) is pgy verify's default for
+    // --scratch-dsn.
+    ScratchDSN    string
     SchemaRoot    string
     Schemas       []string
     MigrationsDir string
@@ -74,6 +77,7 @@ func AttachGlobalFlags(root *cobra.Command) {
     root.PersistentFlags().BoolVar(&cfg.Verbose, "verbose", os.Getenv("PGY_VERBOSE") == "1", "Verbose output")
     root.PersistentFlags().BoolVar(&cfg.JSON, "json", os.Getenv("PGY_JSON") == "1", "JSON output where applicable")
     cfg.SingleTransaction = isTruthy(os.Getenv("PGY_SINGLE_TRANSACTION"))
+    cfg.ScratchDSN = os.Getenv("PGY_SCRATCH_DSN")
     root.PersistentFlags().BoolVar(&cfg.Strict, "strict", isTruthy(os.Getenv("PGY_STRICT")), "Fail on the findings listed in the config's ci.fail_on (default: lock, public_revoke, validate) and refuse --unsafe/--prune unless ci.forbid_unsafe is false; for CI")
 
     // store on context for subcommands
@@ -94,6 +98,9 @@ func AttachGlobalFlags(root *cobra.Command) {
         // DSN
         if !f.Changed("dsn") && os.Getenv("PGY_DSN") == "" && fc.DSN != "" {
             cfg.DSN = fc.DSN
+        }
+        if cfg.ScratchDSN == "" {
+            cfg.ScratchDSN = fc.ScratchDSN
         }
         // schema-root
         if !f.Changed("schema-root") && os.Getenv("PGY_SCHEMA_ROOT") == "" && fc.SchemaRoot != "" {
@@ -181,6 +188,7 @@ func RegisterCommands(ctx context.Context, root *cobra.Command) {
     root.AddCommand(cmdMigrate())
     root.AddCommand(cmdMarkApplied())
     root.AddCommand(cmdStatus())
+    root.AddCommand(cmdVerify())
     root.AddCommand(cmdValidate())
     root.AddCommand(cmdPull())
     root.AddCommand(&cobra.Command{Use: "version", Run: func(cmd *cobra.Command, args []string) { fmt.Println(VersionString()) }})

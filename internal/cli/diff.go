@@ -1,6 +1,7 @@
 package cli
 
 import (
+    "context"
     "encoding/json"
     "errors"
     "fmt"
@@ -75,17 +76,7 @@ Exit codes:
             if err != nil {
                 return err
             }
-            issues := make(chan []validate.Issue, 1)
-            go func() { issues <- validate.FilesWith(schemaPaths, cfg.External) }()
-            type loaded struct {
-                db  *schema.Database
-                err error
-            }
-            load := make(chan loaded, 1)
-            go func() {
-                d, err := schema.LoadAndMerge(schemaPaths)
-                load <- loaded{d, err}
-            }()
+            loading := startSchemaLoad(schemaPaths, cfg.External)
             var conn interface{ Close() }
             var pool *pgxpool.Pool
             var live *diff.Live
@@ -115,66 +106,24 @@ Exit codes:
                 }
             }
 
-            validated := <-issues
-            if validate.HasErrors(validated) {
-                for _, is := range validated {
-                    if is.Severity == validate.Error { fmt.Fprintln(os.Stderr, is.String()) }
-                }
-                cmd.SilenceUsage = true
-                return &exitCodeError{code: 1}
+            compiled, validated, err := loading.wait()
+            if err != nil {
+                if _, ok := AsExitCode(err); ok { cmd.SilenceUsage = true }
+                return err
             }
             for _, is := range validated {
                 if cfg.failsOn("validate") { strict.add("validate", is.String()) }
             }
-            l := <-load
-            if l.err != nil {
-                return l.err
-            }
-            compiled := l.db
-            compiled.External = cfg.External
             if !cfg.Policy.Empty() {
                 for _, is := range validate.CheckPolicy(compiled, cfg.Policy) {
                     if !noWarnings { fmt.Fprintln(os.Stderr, "warning:", is.String()) }
                     if cfg.failsOn("policy") { strict.add("policy", is.String()) }
                 }
             }
-            // fail loudly on dependsOn cycles: the plan's entity order would
-            // not be dependency-correct
-            if _, err := schema.TopologicalSort(compiled); err != nil {
-                return err
-            }
             if pool != nil {
-                if err := diff.IntrospectColumnTypes(ctx, pool, live, compiled); err != nil {
+                everyExpression := strictExpressions || !cmd.Flags().Changed("strict-expressions") && cfg.Migrate.StrictExpressions
+                if err := introspectDeclared(ctx, pool, live, compiled, opts, everyExpression, noWarnings); err != nil {
                     return err
-                }
-                if err := diff.IntrospectExtensions(ctx, pool, live, compiled, opts); err != nil {
-                    return err
-                }
-                if err := diff.IntrospectSettings(ctx, pool, live, compiled); err != nil {
-                    return err
-                }
-                if err := diff.ProbeExtensionObjects(ctx, pool, live, compiled, opts); err != nil && !noWarnings {
-                    fmt.Fprintf(os.Stderr, "warning: the extensions this plan creates could not be created in a transaction that is rolled back, so what they create is unknown to the plan, which drops and creates again the policies and triggers the YAML declares on their tables, and creates a table the YAML declares with columns: %v\n", err)
-                }
-                if err := diff.IntrospectDataWith(ctx, pool, live, compiled, opts); err != nil {
-                    return err
-                }
-                var denied []*diff.DeniedError
-                notDenied := func(err error) error {
-                    var d *diff.DeniedError
-                    if errors.As(err, &d) { denied = append(denied, d); return nil }
-                    return err
-                }
-                if err := notDenied(diff.ProbeViews(ctx, pool, live, compiled)); err != nil && !noWarnings {
-                    fmt.Fprintf(os.Stderr, "warning: views and materialized views were not compared with the YAML, so their queries are left as they are: %v\n", err)
-                }
-                probe := diff.ProbeExpressions
-                if strictExpressions || !cmd.Flags().Changed("strict-expressions") && cfg.Migrate.StrictExpressions { probe = diff.ProbeEveryExpression }
-                if err := notDenied(probe(ctx, pool, live, compiled)); err != nil && !noWarnings {
-                    fmt.Fprintf(os.Stderr, "warning: expressions and types were compared as text only, so one PostgreSQL stores the same way as the YAML may be reported as changed, and an expression that differs only in a cast or a schema as unchanged: %v\n", err)
-                }
-                if d := diff.JoinDenied(denied...); d != nil && !noWarnings {
-                    fmt.Fprintf(os.Stderr, "warning: the role lacks a privilege to compare these with the YAML through the server (%s), so they were compared as text, where an expression or a type PostgreSQL stores in another spelling may be reported as changed and a view or materialized view is left as it is: %s\n", d.Reason, deniedObjects(d.Objects))
                 }
             }
             var steps []group.Step
@@ -223,10 +172,7 @@ Exit codes:
                     cfg.indexPolicy(s.Plan.Warnings, strict, noWarnings)
                 }
             } else {
-                sql = diff.Render(plan)
-                if len(plan.Concurrent)+len(plan.Prelude)+len(plan.ExtensionUpdates) > 0 {
-                    sql = group.Render([]group.Step{{Plan: plan}})
-                }
+                sql = renderPlan(plan)
                 s := map[string]any{}
                 for k, v := range plan.Summary() { s[k] = v }
                 if len(plan.Warnings) > 0 { s["warnings"] = plan.Warnings }
@@ -286,6 +232,99 @@ Exit codes:
     c.Flags().StringVar(&split, "split", "", "Split the diff into one migration group per schema file (file) or directory (dir), ordered by dependencies")
     c.Flags().Lookup("split").NoOptDefVal = group.ModeFile
     return c
+}
+
+// schemaLoad is the validation and the merge of the schema files, which run
+// while the caller introspects the database.
+type schemaLoad struct {
+    external *schema.External
+    issues   chan []validate.Issue
+    merged   chan mergedSchema
+}
+
+type mergedSchema struct {
+    db  *schema.Database
+    err error
+}
+
+// startSchemaLoad starts validating and merging the schema files at paths.
+func startSchemaLoad(paths []string, external *schema.External) *schemaLoad {
+    l := &schemaLoad{external: external, issues: make(chan []validate.Issue, 1), merged: make(chan mergedSchema, 1)}
+    go func() { l.issues <- validate.FilesWith(paths, external) }()
+    go func() {
+        d, err := schema.LoadAndMerge(paths)
+        l.merged <- mergedSchema{d, err}
+    }()
+    return l
+}
+
+// wait returns the merged schema and its validation findings. When one of
+// them is an error it prints the errors on stderr and returns an
+// *exitCodeError with code 1. A dependsOn cycle, with which a plan's order
+// would not be dependency-correct, is an error too.
+func (l *schemaLoad) wait() (*schema.Database, []validate.Issue, error) {
+    issues := <-l.issues
+    if validate.HasErrors(issues) {
+        for _, is := range issues {
+            if is.Severity == validate.Error { fmt.Fprintln(os.Stderr, is.String()) }
+        }
+        return nil, issues, &exitCodeError{code: 1}
+    }
+    m := <-l.merged
+    if m.err != nil { return nil, issues, m.err }
+    m.db.External = l.external
+    if _, err := schema.TopologicalSort(m.db); err != nil { return nil, issues, err }
+    return m.db, issues, nil
+}
+
+// introspectDeclared adds to live, as diff.Introspect returned it, what
+// planning compiled needs besides: column types, extensions, settings, data
+// rows, and the views and expressions compared through the server (every
+// expression with everyExpression). What could not be compared that way is
+// reported on stderr unless noWarnings is set.
+func introspectDeclared(ctx context.Context, pool *pgxpool.Pool, live *diff.Live, compiled *schema.Database, opts diff.Options, everyExpression, noWarnings bool) error {
+    if err := diff.IntrospectColumnTypes(ctx, pool, live, compiled); err != nil {
+        return err
+    }
+    if err := diff.IntrospectExtensions(ctx, pool, live, compiled, opts); err != nil {
+        return err
+    }
+    if err := diff.IntrospectSettings(ctx, pool, live, compiled); err != nil {
+        return err
+    }
+    if err := diff.ProbeExtensionObjects(ctx, pool, live, compiled, opts); err != nil && !noWarnings {
+        fmt.Fprintf(os.Stderr, "warning: the extensions this plan creates could not be created in a transaction that is rolled back, so what they create is unknown to the plan, which drops and creates again the policies and triggers the YAML declares on their tables, and creates a table the YAML declares with columns: %v\n", err)
+    }
+    if err := diff.IntrospectDataWith(ctx, pool, live, compiled, opts); err != nil {
+        return err
+    }
+    var denied []*diff.DeniedError
+    notDenied := func(err error) error {
+        var d *diff.DeniedError
+        if errors.As(err, &d) { denied = append(denied, d); return nil }
+        return err
+    }
+    if err := notDenied(diff.ProbeViews(ctx, pool, live, compiled)); err != nil && !noWarnings {
+        fmt.Fprintf(os.Stderr, "warning: views and materialized views were not compared with the YAML, so their queries are left as they are: %v\n", err)
+    }
+    probe := diff.ProbeExpressions
+    if everyExpression { probe = diff.ProbeEveryExpression }
+    if err := notDenied(probe(ctx, pool, live, compiled)); err != nil && !noWarnings {
+        fmt.Fprintf(os.Stderr, "warning: expressions and types were compared as text only, so one PostgreSQL stores the same way as the YAML may be reported as changed, and an expression that differs only in a cast or a schema as unchanged: %v\n", err)
+    }
+    if d := diff.JoinDenied(denied...); d != nil && !noWarnings {
+        fmt.Fprintf(os.Stderr, "warning: the role lacks a privilege to compare these with the YAML through the server (%s), so they were compared as text, where an expression or a type PostgreSQL stores in another spelling may be reported as changed and a view or materialized view is left as it is: %s\n", d.Reason, deniedObjects(d.Objects))
+    }
+    return nil
+}
+
+// renderPlan returns the SQL of plan, marked up for pgy commit when parts
+// of it need migrations of their own.
+func renderPlan(plan *diff.PlanDiff) string {
+    if len(plan.Concurrent)+len(plan.Prelude)+len(plan.ExtensionUpdates) > 0 {
+        return group.Render([]group.Step{{Plan: plan}})
+    }
+    return diff.Render(plan)
 }
 
 // schemaFiles returns the schema files cfg names or discovered under its
