@@ -17,6 +17,7 @@ import (
 
 type FileConfig struct {
     DSN           string   `yaml:"dsn"`
+    ScratchDSN    string   `yaml:"scratch_dsn"`
     SchemaRoot    string   `yaml:"schema_root"`
     Schemas       []string `yaml:"schemas"`
     MigrationsDir string   `yaml:"migrations_dir"`
