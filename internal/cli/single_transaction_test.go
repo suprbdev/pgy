@@ -156,7 +156,7 @@ func TestMigrateSingleTransactionChecksumsFirst(t *testing.T) {
 }
 
 func TestMigrateSingleTransactionFromConfig(t *testing.T) {
-	pool, dir, run, recorded := singleTransactionSandbox(t, GlobalConfig{SingleTransaction: true})
+	pool, dir, run, recorded := singleTransactionSandbox(t, GlobalConfig{SingleTransaction: singleTransactionOn})
 	writeFiles(t, dir, map[string]string{
 		"9401_a.sql": "create table public.pgytest_st_a (id int);\n",
 		"9402_b.sql": "select this is not sql;\n",
@@ -185,12 +185,12 @@ func TestConfigMigrateSingleTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fc.Migrate == nil || fc.Migrate.SingleTransaction == nil || !*fc.Migrate.SingleTransaction {
+	if fc.Migrate == nil || fc.Migrate.SingleTransaction == nil || *fc.Migrate.SingleTransaction != singleTransactionOn {
 		t.Fatalf("migrate.single_transaction not parsed: %+v", fc.Migrate)
 	}
-	resolved := func() bool {
+	resolved := func() singleTransactionMode {
 		t.Helper()
-		var got bool
+		var got singleTransactionMode
 		root := &cobra.Command{Use: "pgy", SilenceUsage: true, SilenceErrors: true}
 		AttachGlobalFlags(root)
 		root.AddCommand(&cobra.Command{Use: "probe", RunE: func(cmd *cobra.Command, args []string) error {
@@ -208,16 +208,98 @@ func TestConfigMigrateSingleTransaction(t *testing.T) {
 		}
 		return got
 	}
-	if !resolved() {
+	if resolved() != singleTransactionOn {
 		t.Error("migrate.single_transaction: true must turn the mode on")
 	}
 	t.Setenv("PGY_SINGLE_TRANSACTION", "0")
-	if resolved() {
+	if resolved() != singleTransactionOff {
 		t.Error("PGY_SINGLE_TRANSACTION=0 must override the config")
 	}
 	writeFile(t, filepath.Join(dir, "pgy.yaml"), "dsn: x\n")
 	t.Setenv("PGY_SINGLE_TRANSACTION", "1")
-	if !resolved() {
+	if resolved() != singleTransactionOn {
 		t.Error("PGY_SINGLE_TRANSACTION=1 must turn the mode on")
+	}
+	t.Setenv("PGY_SINGLE_TRANSACTION", "all")
+	if resolved() != singleTransactionAll {
+		t.Error("PGY_SINGLE_TRANSACTION=all must include no-transaction migrations")
+	}
+	t.Setenv("PGY_SINGLE_TRANSACTION", "")
+	writeFile(t, filepath.Join(dir, "pgy.yaml"), "migrate:\n  single_transaction: all\n")
+	if resolved() != singleTransactionAll {
+		t.Error("migrate.single_transaction: all must include no-transaction migrations")
+	}
+	writeFile(t, filepath.Join(dir, "pgy.yaml"), "migrate:\n  single_transaction: some\n")
+	if _, _, err := loadFileConfig(dir, ""); err == nil || !strings.Contains(err.Error(), "true, false or all") {
+		t.Errorf("want an error for an unknown value, got %v", err)
+	}
+}
+
+func TestMigrateSingleTransactionFlagValues(t *testing.T) {
+	for arg, want := range map[string]singleTransactionMode{
+		"--single-transaction":       singleTransactionOn,
+		"--single-transaction=true":  singleTransactionOn,
+		"--single-transaction=1":     singleTransactionOn,
+		"--single-transaction=false": singleTransactionOff,
+		"--single-transaction=all":   singleTransactionAll,
+	} {
+		c := cmdMigrate()
+		if err := c.ParseFlags([]string{arg}); err != nil {
+			t.Errorf("%s: %v", arg, err)
+			continue
+		}
+		if got := c.Flags().Lookup("single-transaction").Value.String(); got != want.String() {
+			t.Errorf("%s: got %s, want %s", arg, got, want.String())
+		}
+	}
+	if err := cmdMigrate().ParseFlags([]string{"--single-transaction=some"}); err == nil || !strings.Contains(err.Error(), "true, false or all") {
+		t.Errorf("want an error for an unknown value, got %v", err)
+	}
+}
+
+func TestMigrateSingleTransactionAllIncludesValidate(t *testing.T) {
+	pool, dir, run, recorded := singleTransactionSandbox(t, GlobalConfig{})
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `create table public.pgytest_st_a (id int primary key); insert into public.pgytest_st_a values (1);
+		create table public.pgytest_st_b (a int); insert into public.pgytest_st_b values (2)`); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, dir, map[string]string{
+		"9401_a.sql": "alter table public.pgytest_st_b add constraint pgytest_st_ck check (a > 0) not valid;\n" +
+			"alter table public.pgytest_st_b add constraint pgytest_st_fk foreign key (a) references public.pgytest_st_a (id) not valid;\n",
+		"9402_a_concurrent.sql": "-- pgy:no-transaction\n" +
+			"alter table public.pgytest_st_b validate constraint pgytest_st_ck;\n" +
+			"alter table public.pgytest_st_b validate constraint pgytest_st_fk;\n",
+		"9403_b.sql": "comment on table public.pgytest_st_b is 'x';\n",
+	})
+	constraints := func(validated bool) int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `select count(*) from pg_constraint where conname in ('pgytest_st_ck', 'pgytest_st_fk') and convalidated = $1`, validated).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if err := run("--single-transaction"); err == nil || !strings.Contains(err.Error(), "9402_a_concurrent.sql") || !strings.Contains(err.Error(), "--single-transaction=all") {
+		t.Errorf("want a refusal naming 9402_a_concurrent.sql and the opt-in, got %v", err)
+	}
+	var exit *exitCodeError
+	if err := run("--single-transaction=all", "--dry-run"); !errors.As(err, &exit) || exit.code != 2 {
+		t.Errorf("--dry-run must report pending migrations, got %v", err)
+	}
+	if err := run("--single-transaction=all"); err == nil || !strings.Contains(err.Error(), "9402_a_concurrent.sql: statement 2 of 2") {
+		t.Errorf("the violating row must fail the validation, got %v", err)
+	}
+	if got := recorded(); len(got) != 0 || constraints(false)+constraints(true) != 0 {
+		t.Errorf("a failed validation must roll everything back, recorded %v", got)
+	}
+	if _, err := pool.Exec(ctx, `update public.pgytest_st_b set a = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("--single-transaction=all"); err != nil {
+		t.Fatal(err)
+	}
+	if got := recorded(); len(got) != 3 || constraints(true) != 2 {
+		t.Errorf("all migrations must be applied, recorded %v, %d constraints validated", got, constraints(true))
 	}
 }

@@ -117,7 +117,7 @@ Settings come from flags, then environment variables, then a config file, then d
 | `--config` | `PGY_CONFIG` | `pgy.yaml`, `pgy.yml`, `.pgy.yaml`, `.pgy.yml` | config file |
 | `--quiet`, `--verbose`, `--json` | `PGY_QUIET=1`, `PGY_VERBOSE=1`, `PGY_JSON=1` | | |
 | `--strict` | `PGY_STRICT=1` | off | for CI: fail on the findings in `ci.fail_on` (see [Strict mode](#strict-mode)) |
-| `pgy migrate --single-transaction` | `PGY_SINGLE_TRANSACTION=1` | off | apply all pending migrations in one transaction (see [Applying migrations in one transaction](#applying-migrations-in-one-transaction)); `migrate.single_transaction` in the config |
+| `pgy migrate --single-transaction[=all]` | `PGY_SINGLE_TRANSACTION=1` or `all` | off | apply all pending migrations in one transaction; `all` includes no-transaction migrations that can run in one (see [Applying migrations in one transaction](#applying-migrations-in-one-transaction)); `migrate.single_transaction` in the config |
 
 A config file uses the same names:
 
@@ -206,8 +206,8 @@ policy:
 | `pgy diff [--unsafe] [--prune] [--split[=dir]] [--from-empty] [--strict-expressions]` | Writes the SQL that brings the database to the YAML. Exits 2 when there are changes. `--from-empty` plans against an empty database without connecting. `--strict-expressions` compares every declared expression through the server, not only those the text comparison can't settle, which takes longer (see [How expressions are compared](docs/schema.md#how-expressions-are-compared)). Warnings about locks and schema problems go to stderr (`--no-warnings` silences them). An error `pgy validate` would report fails it with exit 1, and nothing is written. |
 | `pgy buffer [--stat] [--clear]` | Prints, summarises or deletes the buffer. |
 | `pgy commit NAME` | Turns the buffer into `migrations/NNNN_NAME.sql` with a checksum header. Some changes add files around it: `NNNN_NAME_extension_updates.sql` first for extension updates, `NNNN_NAME_enum_values.sql` before it for new enum labels, and `NNNN_NAME_concurrent.sql` after it for statements that must run outside a transaction. A split buffer writes several groups. Warns when a schema file changed after `pgy diff` wrote the buffer. |
-| `pgy migrate [--dry-run] [--until N] [--limit N] [--lock-timeout D] [--statement-timeout D] [--retries N] [--retry-wait D] [--single-transaction]` | Applies pending migrations in order, each in its own transaction, after verifying checksums. `--retries` retries a migration that failed to get a lock. `--single-transaction` applies them all in one transaction instead (see [Applying migrations in one transaction](#applying-migrations-in-one-transaction)). |
-| `pgy status [--json]` | Shows the current, last and pending migrations, and history warnings. Exits 2 when some are pending. Notes when `pgy migrate` would apply them in a single transaction (`single_transaction` in `--json`). |
+| `pgy migrate [--dry-run] [--until N] [--limit N] [--lock-timeout D] [--statement-timeout D] [--retries N] [--retry-wait D] [--single-transaction[=all]]` | Applies pending migrations in order, each in its own transaction, after verifying checksums. `--retries` retries a migration that failed to get a lock. `--single-transaction` applies them all in one transaction instead (see [Applying migrations in one transaction](#applying-migrations-in-one-transaction)). |
+| `pgy status [--json]` | Shows the current, last and pending migrations, and history warnings. Exits 2 when some are pending. Notes when `pgy migrate` would apply them in a single transaction (`single_transaction` in `--json`, and `single_transaction_all` for the `all` mode). |
 | `pgy verify --scratch-dsn DSN [--in-place] [--no-prune] [--json]` | Applies every migration to a temporary database and compares the result with the YAML. Exits 2 and prints the remaining SQL when they differ (see [Verifying migrations](#verifying-migrations)). |
 | `pgy init` | Creates the migrations table. `migrate` and `status` also create it when it is missing. Only what is missing is created: a role without `CREATE` on the database can use a migrations table in a schema it owns (`--migrations-table app.pgy_migrations`), and one that already exists needs no `CREATE` privilege at all. |
 | `pgy mark-applied --force NAME` | Records migrations up to NAME as applied without running them, and removes later records. |
@@ -339,12 +339,21 @@ migrate:
 
 The advisory lock is held as usual, `--until` and `--limit` choose the pending migrations as usual, and `--lock-timeout` and `--statement-timeout` apply to the whole transaction. Before anything runs, pgy verifies the checksums of all pending migrations and refuses, naming the file and the statement, when one of them can't run in a transaction:
 
-- a migration marked `-- pgy:no-transaction` or `-- pgy:new-session`, such as the `_concurrent` and `_extension_updates` migrations `pgy commit` writes;
+- a migration marked `-- pgy:new-session`, such as the `_extension_updates` migrations `pgy commit` writes;
+- a migration marked `-- pgy:no-transaction`, such as the `_concurrent` migrations `pgy commit` writes, unless you [include them](#including-no-transaction-migrations);
 - a statement PostgreSQL refuses inside a transaction block: `VACUUM`, `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX ... CONCURRENTLY`, `REINDEX SCHEMA`/`DATABASE`/`SYSTEM`, `CREATE`/`DROP DATABASE`, `CREATE`/`DROP TABLESPACE`, `ALTER DATABASE ... SET TABLESPACE`, `ALTER SYSTEM`, `DETACH PARTITION ... CONCURRENTLY`, `CLUSTER` without a table, `DISCARD ALL`, `CREATE SUBSCRIPTION` unless `create_slot` or `connect` is false, and `ALTER SUBSCRIPTION` that refreshes publications;
 - `BEGIN`, `COMMIT`, `ROLLBACK` and other transaction control statements, which would end the transaction early;
 - `ALTER TYPE ... ADD VALUE` followed by a statement that uses the new value, since PostgreSQL rejects a new enum value until the transaction that added it commits. pgy looks for the value's string literal in the later statements, `DO` blocks and `LANGUAGE sql` routine bodies, so an unrelated string equal to the value also triggers the refusal.
 
 `pgy migrate --dry-run --single-transaction` runs the same checks, and says on stderr that the migrations would run in one transaction. To get past a refused migration, apply the ones before it with `--until`, then the rest without `--single-transaction`. What the checks don't catch (`DROP SUBSCRIPTION` of a subscription with a replication slot, a procedure that commits, a trigger event still pending when a later statement alters its table) fails when it runs, and rolls back every migration of the run. A failure names the file, the statement's number and its text. `--retries` retries the whole transaction after a lock timeout or deadlock. The locks every migration takes are held until the last one commits, so a long run blocks more of the database for longer, and many migrations together may need a larger `max_locks_per_transaction`.
+
+#### Including no-transaction migrations
+
+A foreign key or check added to an existing table is validated in a `_concurrent` migration, which plain `--single-transaction` refuses. `--single-transaction=all` includes migrations marked `-- pgy:no-transaction` when all their statements pass the checks above, so such a change can migrate in one transaction. The other two settings take the same value: `PGY_SINGLE_TRANSACTION=all`, and `single_transaction: all` in the config. The `=` is required on the command line. A marked migration that holds a statement such as `CREATE INDEX CONCURRENTLY` is still refused, and so is every `-- pgy:new-session` migration.
+
+> **Warning:** on its own, `VALIDATE CONSTRAINT` doesn't block reads or writes. In a single transaction it scans the table while the locks of the statements before it are held: adding a check blocks reads and writes of the table until the transaction ends, and adding a foreign key blocks writes to both tables. On a large, busy table, let the `_concurrent` migration run separately instead.
+
+`--dry-run --single-transaction=all` names the marked migrations it would include on stderr.
 
 ## Grouped migrations
 
