@@ -27,7 +27,7 @@ func cmdMigrate() *cobra.Command {
     var statementTimeout string
     var retries int
     var retryWait time.Duration
-    var singleTransaction bool
+    var singleTransaction singleTransactionMode
     c := &cobra.Command{
         Use:   "migrate",
         Short: "Apply pending migrations",
@@ -36,7 +36,11 @@ func cmdMigrate() *cobra.Command {
 Each migration runs in its own transaction. With --single-transaction (or
 migrate.single_transaction in the config) all pending migrations run in one
 transaction: either all of them are applied or none is. Migrations that
-cannot run in a transaction are refused before anything runs.
+cannot run in a transaction are refused before anything runs, and so are
+those marked -- pgy:no-transaction. --single-transaction=all includes the
+marked ones whose statements can all run in a transaction, such as VALIDATE
+CONSTRAINT, which then scans the table while the locks of the migrations
+before it are held.
 
 Exit codes:
   0  Success (migrations applied, or already up to date)
@@ -78,7 +82,7 @@ Exit codes:
                     if err != nil { return nil, err }
                     ms = append(ms, m)
                 }
-                if err := db.CheckSingleTransaction(ms); err != nil {
+                if err := db.CheckSingleTransaction(ms, singleTransaction == singleTransactionAll); err != nil {
                     return nil, fmt.Errorf("--single-transaction: %w", err)
                 }
                 return ms, nil
@@ -90,9 +94,15 @@ Exit codes:
                 printHistoryWarnings(allFiles, applied)
                 toApply, err := pending()
                 if err != nil { return err }
-                if singleTransaction && len(toApply) > 0 {
-                    if _, err := loadAll(toApply); err != nil { return err }
-                    if !cfg.Quiet { fmt.Fprintln(os.Stderr, "the pending migrations would be applied in a single transaction") }
+                if singleTransaction != singleTransactionOff && len(toApply) > 0 {
+                    ms, err := loadAll(toApply)
+                    if err != nil { return err }
+                    if !cfg.Quiet {
+                        fmt.Fprintln(os.Stderr, "the pending migrations would be applied in a single transaction")
+                        for _, m := range ms {
+                            if m.NoTransaction { fmt.Fprintf(os.Stderr, "%s, marked %s, would run while the locks of the migrations before it are held\n", m.Name, db.NoTransactionDirective) }
+                        }
+                    }
                 }
                 for _, f := range toApply { fmt.Println(f) }
                 if len(toApply) == 0 && !cfg.Quiet { fmt.Println("no pending migrations") }
@@ -121,7 +131,7 @@ Exit codes:
                         if wait *= 2; wait > 30*time.Second { wait = 30 * time.Second }
                     }
                 }
-                if singleTransaction && len(toApply) > 0 {
+                if singleTransaction != singleTransactionOff && len(toApply) > 0 {
                     ms, err := loadAll(toApply)
                     if err != nil { return err }
                     err = withRetries("single transaction", true, func() error { return db.ApplyMigrations(ctx, pool, ms, lt, st) })
@@ -149,7 +159,8 @@ Exit codes:
     c.Flags().StringVar(&statementTimeout, "statement-timeout", "", "SET statement_timeout (e.g. 30s); default: the config's policy.statement_timeout")
     c.Flags().IntVar(&retries, "retries", 0, "Retry a migration up to N times when it fails to get a lock (lock_timeout or deadlock); migrations without a transaction are not retried")
     c.Flags().DurationVar(&retryWait, "retry-wait", 2*time.Second, "Wait before the first retry; doubled after each retry, up to 30s")
-    c.Flags().BoolVar(&singleTransaction, "single-transaction", false, "Apply all pending migrations in one transaction, so that all or none of them are applied; default: PGY_SINGLE_TRANSACTION, then the config's migrate.single_transaction")
+    c.Flags().Var(&singleTransaction, "single-transaction", "Apply all pending migrations in one transaction, so that all or none of them are applied; =all includes no-transaction migrations whose statements can run in one; default: PGY_SINGLE_TRANSACTION, then the config's migrate.single_transaction")
+    c.Flags().Lookup("single-transaction").NoOptDefVal = "true"
     return c
 }
 

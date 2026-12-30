@@ -52,26 +52,25 @@ func ApplyMigrations(ctx context.Context, pool *PoolShim, ms []Migration, lockTi
 
 // CheckSingleTransaction reports, before anything runs, why ms cannot be
 // applied together in one transaction: a migration marked with
-// NoTransactionDirective or NewSessionDirective; a statement PostgreSQL
-// refuses inside a transaction block (VACUUM, CREATE/DROP INDEX
-// CONCURRENTLY, REINDEX ... CONCURRENTLY and REINDEX SCHEMA, DATABASE or
-// SYSTEM, CREATE/DROP DATABASE, CREATE/DROP TABLESPACE, ALTER DATABASE ...
-// SET TABLESPACE, ALTER SYSTEM, DETACH PARTITION ... CONCURRENTLY, CLUSTER
-// without a table, DISCARD ALL, CREATE SUBSCRIPTION unless create_slot or
-// connect is false, ALTER SUBSCRIPTION that refreshes publications); a
-// transaction control statement (BEGIN, COMMIT, ROLLBACK, ...), which would
-// end the transaction early; or ALTER TYPE ... ADD VALUE followed by a
-// statement containing the new value's literal, since PostgreSQL rejects
-// the use of an enum value added in the same transaction. The last check
-// matches the literal's text, so an unrelated string equal to the value
-// also trips it. It returns nil when ms may run in one transaction.
-func CheckSingleTransaction(ms []Migration) error {
+// NewSessionDirective, or with NoTransactionDirective unless
+// includeNoTransaction is set, which leaves its statements to the other
+// checks; a statement PostgreSQL refuses inside a transaction block
+// (VACUUM, CREATE/DROP INDEX CONCURRENTLY, REINDEX ... CONCURRENTLY and
+// REINDEX SCHEMA, DATABASE or SYSTEM, CREATE/DROP DATABASE, CREATE/DROP
+// TABLESPACE, ALTER DATABASE ... SET TABLESPACE, ALTER SYSTEM, DETACH
+// PARTITION ... CONCURRENTLY, CLUSTER without a table, DISCARD ALL, CREATE
+// SUBSCRIPTION unless create_slot or connect is false, ALTER SUBSCRIPTION
+// that refreshes publications); a transaction control statement (BEGIN,
+// COMMIT, ROLLBACK, ...), which would end the transaction early; or ALTER
+// TYPE ... ADD VALUE followed by a statement containing the new value's
+// literal, since PostgreSQL rejects the use of an enum value added in the
+// same transaction. The last check matches the literal's text, so an
+// unrelated string equal to the value also trips it. It returns nil when
+// ms may run in one transaction.
+func CheckSingleTransaction(ms []Migration, includeNoTransaction bool) error {
     type added struct{ migration, literal, stmt string }
     var values []added
     for _, m := range ms {
-        if HasNoTransactionDirective(m.SQL) {
-            return fmt.Errorf("%s runs without a transaction (%s), so it cannot be applied in a single transaction", m.Name, NoTransactionDirective)
-        }
         if HasNewSessionDirective(m.SQL) {
             return fmt.Errorf("%s runs each statement in a session of its own (%s), so it cannot be applied in a single transaction", m.Name, NewSessionDirective)
         }
@@ -89,6 +88,9 @@ func CheckSingleTransaction(ms []Migration) error {
             if lit != "" {
                 values = append(values, added{m.Name, lit, stmt})
             }
+        }
+        if !includeNoTransaction && HasNoTransactionDirective(m.SQL) {
+            return fmt.Errorf("%s is marked to run without a transaction (%s); PostgreSQL accepts its statements inside one, so --single-transaction=all includes it, holding the locks of the migrations before it while it runs", m.Name, NoTransactionDirective)
         }
     }
     return nil

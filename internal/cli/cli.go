@@ -48,7 +48,7 @@ type GlobalConfig struct {
     External *schema.External
     // SingleTransaction (PGY_SINGLE_TRANSACTION, migrate.single_transaction)
     // is pgy migrate's default for --single-transaction.
-    SingleTransaction bool
+    SingleTransaction singleTransactionMode
 }
 
 // failsOn reports whether a --strict run fails on a finding of kind.
@@ -76,7 +76,7 @@ func AttachGlobalFlags(root *cobra.Command) {
     root.PersistentFlags().BoolVar(&cfg.Quiet, "quiet", os.Getenv("PGY_QUIET") == "1", "Suppress non-essential output")
     root.PersistentFlags().BoolVar(&cfg.Verbose, "verbose", os.Getenv("PGY_VERBOSE") == "1", "Verbose output")
     root.PersistentFlags().BoolVar(&cfg.JSON, "json", os.Getenv("PGY_JSON") == "1", "JSON output where applicable")
-    cfg.SingleTransaction = isTruthy(os.Getenv("PGY_SINGLE_TRANSACTION"))
+    cfg.SingleTransaction = singleTransactionFromEnv(os.Getenv("PGY_SINGLE_TRANSACTION"))
     cfg.ScratchDSN = os.Getenv("PGY_SCRATCH_DSN")
     root.PersistentFlags().BoolVar(&cfg.Strict, "strict", isTruthy(os.Getenv("PGY_STRICT")), "Fail on the findings listed in the config's ci.fail_on (default: lock, public_revoke, validate) and refuse --unsafe/--prune unless ci.forbid_unsafe is false; for CI")
 
